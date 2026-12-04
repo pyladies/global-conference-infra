@@ -243,14 +243,10 @@ class Bot(commands.Bot):
         self.save_state()
 
 
-class OptionButton(discord.ui.Button):
-    def __init__(self, bot: Bot, label: str, qid: int, row: int = 0):
-        super().__init__(style=discord.ButtonStyle.secondary, label=label[:80], row=row)
-        self.bot = bot
-        self.qid = qid
-
-    async def callback(self, interaction: discord.Interaction):
-        messages_correct = [
+# Messages shown after answering. "code" is used by the Python Code game, "logo" by the others.
+MESSAGES = {
+    "logo": {
+        "correct": [
             "That's correct!",
             "Good guess ;)",
             "Perfect!",
@@ -258,8 +254,8 @@ class OptionButton(discord.ui.Button):
             "Correct answer",
             "It seems you knew the logo!",
             "Too easy? You are correct :D",
-        ]
-        messages_incorrect = [
+        ],
+        "incorrect": [
             "No, that's incorrect",
             "Mmm, maybe next time",
             "Sadly, that's incorrect",
@@ -267,12 +263,46 @@ class OptionButton(discord.ui.Button):
             "Better to try again",
             "Wrong answer",
             "The logo was maybe difficult to guess :(",
-        ]
-        messages_late = [
+        ],
+        "late": [
             "Time's up!",
             "Too slow, the clock won this round",
-        ]
+        ],
+    },
+    "code": {
+        "correct": [
+            "That's correct!",
+            "You run Python in your head!",
+            "The interpreter agrees with you",
+            "Nice, you read that code like a pro",
+            "Correct! No debugger needed",
+            "Too easy? Time for a one-liner",
+            "That's the output!",
+        ],
+        "incorrect": [
+            "No, that's not what it prints",
+            "SyntaxError: wrong answer",
+            "The interpreter disagrees",
+            "Did you read the code, or just the options?",
+            "It works on my machine... but not like that",
+            "That one was a tricky snippet :(",
+            "Almost, but Python thinks otherwise",
+        ],
+        "late": [
+            "Time's up! The code is still running...",
+            "TimeoutError: too slow",
+        ],
+    },
+}
 
+
+class OptionButton(discord.ui.Button):
+    def __init__(self, bot: Bot, label: str, qid: int, row: int = 0):
+        super().__init__(style=discord.ButtonStyle.secondary, label=label[:80], row=row)
+        self.bot = bot
+        self.qid = qid
+
+    async def callback(self, interaction: discord.Interaction):
         user_id = str(interaction.user.id)
         pending = self.bot.pending.get(user_id)
 
@@ -287,6 +317,7 @@ class OptionButton(discord.ui.Button):
 
         del self.bot.pending[user_id]
         game = self.bot.sets[pending["set"]]
+        messages = MESSAGES["code" if isinstance(game, CodeGame) else "logo"]
         stats = self.bot.get_stats(user_id, game.key)
         late = time.time() > pending["expires"]
         correct = not late and self.label == pending["label"]
@@ -297,7 +328,7 @@ class OptionButton(discord.ui.Button):
             stats["streak"] += 1
             stats["seen"].append(pending["answer"])
             extra, file = game.reveal(pending["answer"])
-            desc = f"## {random.choice(messages_correct)}\n{extra}"
+            desc = f"## {random.choice(messages["correct"])}\n{extra}"
             if stats["streak"] >= 2:
                 desc += f"\n\n\N{FIRE} Streak: **{stats['streak']}**"
             embed = discord.Embed(
@@ -308,7 +339,7 @@ class OptionButton(discord.ui.Button):
         else:
             stats["incorrect"] += 1
             stats["streak"] = 0
-            text = random.choice(messages_late if late else messages_incorrect)
+            text = random.choice(messages["late" if late else "incorrect"])
             embed = discord.Embed(
                 title="\N{CROSS MARK} " + ("Too late" if late else "Incorrect"),
                 colour=RED,

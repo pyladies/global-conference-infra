@@ -1,10 +1,18 @@
 import logging
+import re
 import sys
 import tomllib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 _logger = logging.getLogger(f"bot.{__name__}")
+
+
+def load_toml(path: Path) -> dict:
+    """Load a TOML file, treating a bare `KEY =` (no value) as an empty string."""
+    text = path.read_text(encoding="utf-8")
+    text = re.sub(r'^(\s*[A-Za-z0-9_.-]+\s*=)[ \t]*(#.*)?$', r'\1 ""', text, flags=re.M)
+    return tomllib.loads(text)
 
 
 class Singleton(type):
@@ -25,8 +33,7 @@ class Config(metaclass=Singleton):
         config = None
         self.BASE_PATH = Path(__file__).resolve().parent
         self.CONFIG_PATH = self._get_config_path(self.BASE_PATH)
-        with self.CONFIG_PATH.open("rb") as f:
-            config = tomllib.load(f)
+        config = load_toml(self.CONFIG_PATH)
 
         if not config:
             _logger.critical("Error: Failed to load the config file at '%s'", self.CONFIG_PATH)
@@ -37,10 +44,14 @@ class Config(metaclass=Singleton):
             self.GAME_CHANNEL_ID = config["game"]["CHANNEL_ID"]
             self.RANKING_CHANNEL_ID = config["game"]["RANKING_CHANNEL_ID"]
 
-            # Pretix
-            self.PRETIX_URL = config["pretix"]["PRETIX_URL"]
-            self.PRETIX_TOKEN = config["pretix"]["PRETIX_TOKEN"]
-            self.DONATIONS_CHANNEL_ID = config["pretix"]["DONATIONS_CHANNEL_ID"]
+            # Pretix (optional: disabled if any value is missing or empty)
+            pretix = config.get("pretix", {})
+            self.PRETIX_URL = pretix.get("PRETIX_URL")
+            self.PRETIX_TOKEN = pretix.get("PRETIX_TOKEN")
+            self.DONATIONS_CHANNEL_ID = pretix.get("DONATIONS_CHANNEL_ID")
+            self.PRETIX_ENABLED = all(
+                v not in (None, "") for v in (self.PRETIX_URL, self.PRETIX_TOKEN, self.DONATIONS_CHANNEL_ID)
+            )
 
         except KeyError:
             _logger.exception(

@@ -31,8 +31,8 @@ For Pretix attendance certificates, also set `PRETIX_API_TOKEN`,
 No 2024 event or ticket IDs are reused. The original confirmed-payment and
 non-test-order filtering is retained.
 
-The attendee email (only used when sending is enabled) includes Recap and
-Post-Conference Survey sections. `RECAP_URL` and `PLAYLIST_URL` have no default
+Attendee and contributor emails share one text: the thank-you line, then Recap,
+Post-Conference Survey and Stay in touch sections. `RECAP_URL` and `PLAYLIST_URL` have no default
 and must be set before sending; `SURVEY_URL` defaults to the 2026 survey page.
 Open all three links before any delivery.
 
@@ -44,11 +44,17 @@ address is a group, so sign in as an account that has it under Gmail
 
     python util.py                # contributor certificates from the sheet
     python util.py contributors --range 'Organizers!A2:C40'   # only those rows
+    python util.py contributors --range 'Sheet1!A2:C' --only 'Organizers!B2:B'
+                                  # whole sheet read, only those people processed
     python util.py attendees      # attendee certificates from Pretix
+    python util.py attendees --sample 2 --print-emails
+                                  # local look: 2 per ticket type, never sends
     python util.py test ...       # one certificate, emailed to one address
 
 `contributors` and `attendees` only generate PDFs unless `SEND_CERTIFICATE_EMAILS=yes`
-is set; they print which mode they are in at the start.
+is set; they print which mode they are in at the start. Add `--print-emails` to
+also print each email that would be sent (recipient, subject, attachment name
+and text) while emails are off.
 
 Each certificate is emailed once and recorded in `email_sent_certificates.txt`.
 A contributor is emailed again only when the certificate is different: a corrected
@@ -87,6 +93,9 @@ Live generation and delivery have not been run. Remaining steps:
   `python util.py attendees`.
 - People who are both contributors and attendees get two certificates, one from
   each run. This is accepted; nothing de-duplicates across the two sources.
+- Speaker and sponsor ticket holders get the same attendee certificate as
+  general admission. The ticket type is not printed; role wording comes only
+  from the contributor sheet.
 - Open the recap, survey and playlist links, and check the generated PDFs
   before enabling email delivery.
 

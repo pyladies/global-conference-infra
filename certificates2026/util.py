@@ -6,7 +6,6 @@ import os.path
 import hashlib
 import re
 
-from textwrap import dedent
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -66,6 +65,80 @@ def attachment_filename(name, role):
     return re.sub(r'[\\/:*?"<>|\r\n\t]+', "-", f"{name} {role}").strip() + ".pdf"
 
 
+def certificate_email(name, thanks):
+    """Plain and HTML bodies of the certificate email, shared by attendees and contributors.
+
+    thanks is the opening sentence, for example "Thank you for being a Speaker at PyLadiesCon."
+    """
+    body_plain = f"""\
+Dear {name},
+
+{thanks} Attached is your Certificate of Participation for
+PyLadiesCon 2026 held from {CONFERENCE_DATES}.
+
+* Recap
+
+Check out our conference recap for a summary of what we've accomplished at this year's conference.
+
+{RECAP_URL}
+
+Watch any missed talks on our YouTube Playlist.
+
+{PLAYLIST_URL}
+
+* Post-Conference Survey
+
+We would also like to invite you to share your feedback about the conference.
+Please take a few minutes to fill out this form.
+
+{SURVEY_URL}
+
+* Stay in touch
+
+Get news about PyLadiesCon by following us across social media platforms, and by subscribing to our YouTube channel and RSS Feed.
+
+- Mastodon: https://fosstodon.org/@pyladiescon
+- BlueSky: https://bsky.app/profile/pyladiescon.bsky.social
+- Instagram: https://instagram.com/pyladiescon
+- LinkedIn: https://www.linkedin.com/company/pyladiescon
+- YouTube: https://www.youtube.com/@PyLadiesGlobal
+- RSS Feed: https://conference.pyladies.com/index.xml
+
+Use our hashtags: #PyLadiesCon and #PyLadies.
+
+PyLadiesCon Organizers
+"""
+    body_html = f"""\
+<p>Dear {name},</p>
+<p>{thanks} Attached is your Certificate of Participation for
+PyLadiesCon 2026 held from {CONFERENCE_DATES}.</p>
+<p><b>Recap</b></p>
+<p>Check out our <a href="{RECAP_URL}">conference recap</a> for a summary of what we've accomplished at this year's conference.
+Watch any missed talks on our <a href="{PLAYLIST_URL}">YouTube Playlist</a>.</p>
+<p><b>Post-Conference Survey</b></p>
+<p>We would also like to invite you to share your feedback about the conference.
+Please take a few minutes to fill out <a href="{SURVEY_URL}"><b>this form</b></a>.</p>
+<p><b>Stay in touch</b></p>
+<p>Get news about PyLadiesCon by following us across social media platforms like
+<a href="https://fosstodon.org/@pyladiescon">Mastodon</a>,
+<a href="https://bsky.app/profile/pyladiescon.bsky.social">Bluesky</a>,
+<a href="https://instagram.com/pyladiescon">Instagram</a>,
+<a href="https://www.linkedin.com/company/pyladiescon">LinkedIn</a>,
+and by subscribing to our <a href="https://www.youtube.com/@PyLadiesGlobal">YouTube channel</a>
+and <a href="https://conference.pyladies.com/index.xml">RSS Feed</a>.
+Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.</p>
+<p>PyLadiesCon Organizers</p>
+"""
+    return body_plain, body_html
+
+
+def require_email_links():
+    """The recap, playlist and survey links must be set before any email is sent."""
+    if os.environ.get("SEND_CERTIFICATE_EMAILS") == "yes":
+        for name in ("RECAP_URL", "PLAYLIST_URL", "SURVEY_URL"):
+            required(name)
+
+
 def role_phrase(roles):
     """Turn ["Speaker", "MC"] into "a Speaker and an MC" for use mid-sentence.
 
@@ -82,6 +155,10 @@ def role_phrase(roles):
             if 1 < len(first_word) <= 4 and first_word.isupper():
                 # Short all-caps words are read letter by letter: "an MC", "a PSF".
                 article = "an" if first_word[0] in "AEFHILMNORSX" else "a"
+            elif re.match(r"(honou?r|honest|hour|heir)", text, re.IGNORECASE):
+                article = "an"  # silent h: "an Honoured contributor"
+            elif re.match(r"(uni(?!n)|use|euro|one\b)", text, re.IGNORECASE):
+                article = "a"  # consonant sound: "a University liaison", "a User group lead"
             else:
                 article = "an" if text[:1].lower() in "aeiou" else "a"
             text = f"{article} {text}"
@@ -117,6 +194,8 @@ class PyLadiesCon:
     # The test command sets this so it can send without SEND_CERTIFICATE_EMAILS=yes
     # and without reading or writing the sent log.
     test_mode = False
+    # Set by --print-emails: when emails are off, print what would have been sent.
+    print_emails = False
 
     def __init__(self):
         required("GSLIDES_TEMPLATE_ID")
@@ -159,6 +238,16 @@ class PyLadiesCon:
     def send_certificate_email(self, subject, sender_name, body_plain, body_html, sender_email, recipients, order_id, log_file=None, log_id=None, attachment_name=None):
         # Explicit opt-in preserves the original delivery workflow without sending by default.
         if not self.test_mode and os.environ.get("SEND_CERTIFICATE_EMAILS") != "yes":
+            if self.print_emails:
+                print("-" * 72)
+                print("NOT SENT. This is the email that would be sent:")
+                print(f"From: {sender_name} <{sender_email}>")
+                print(f"To: {', '.join(recipients)}")
+                print(f"Subject: {subject}")
+                print(f"Attachment: {attachment_name or order_id + '.pdf'}")
+                print()
+                print(body_plain.strip())
+                print("-" * 72)
             return
         LOG_FILE = log_file or "email_sent_certificates.txt"
         # order_id names the PDF; log_id is what marks a recipient as already emailed.
@@ -203,13 +292,22 @@ class PyLadiesCon:
             f.write(log_id)
             f.write("\n")
 
-    def generate_certificates(self):
-        if os.environ.get("SEND_CERTIFICATE_EMAILS") == "yes":
-            for name in ("RECAP_URL", "PLAYLIST_URL", "SURVEY_URL"):
-                required(name)
+    def generate_certificates(self, sample_per_ticket=None):
+        """Attendee certificates from Pretix orders.
+
+        sample_per_ticket stops after that many certificates of each ticket type,
+        for a quick local look without going through every order.
+        """
+        require_email_links()
+        tickets = {ticket_id(name): label for name, label in (
+            ("ITEM_ID_GENERAL_TICKET", "general"), ("ITEM_ID_SPEAKER_TICKET", "speaker"),
+            ("ITEM_ID_SPONSOR_TICKET", "sponsor"))}
+        sampled = dict.fromkeys(tickets, 0)
 
         response = self.pretix_wrapper.get_orders()
         for order in response:
+            if sample_per_ticket is not None and all(n >= sample_per_ticket for n in sampled.values()):
+                break
 
             # "p" is a paid order. Cancelled, expired and pending orders get no certificate.
             if not order["testmode"] and order.get("status") == "p":
@@ -223,7 +321,7 @@ class PyLadiesCon:
 
                 if payment_confirmed:
                     for item in items:
-                        if item["item"] in [ticket_id("ITEM_ID_GENERAL_TICKET"), ticket_id("ITEM_ID_SPEAKER_TICKET"), ticket_id("ITEM_ID_SPONSOR_TICKET")]:
+                        if item["item"] in tickets:
                             order_position = f"{item['order']}-{item['positionid']}"
                             if item.get("canceled"):
                                 continue
@@ -232,85 +330,15 @@ class PyLadiesCon:
                             if not attendee_name or not attendee_email:
                                 print(f"WARN: {order_position} has no attendee name or email. Skipping")
                                 continue
+                            if sample_per_ticket is not None:
+                                if sampled[item["item"]] >= sample_per_ticket:
+                                    continue
+                                sampled[item["item"]] += 1
+                            print(f"{order_position} ({tickets[item['item']]} ticket): {attendee_name} <{attendee_email}>")
                             self.generate_certificate(order_position, attendee_name)
 
-                            body_plain = dedent(f"""
-                            Dear {attendee_name},
-
-
-        Thank you for participating at PyLadiesCon. Attached is your Certificate of Participation for
-        PyLadiesCon 2026 held from {CONFERENCE_DATES}.
-
-        * Recap
-
-        Check out our conference recap for a summary of what we've accomplished at this year's conference.
-
-        {RECAP_URL}
-
-        Watch any missed talks on our YouTube Playlist.
-
-        {PLAYLIST_URL}
-
-
-        * Post-Conference Survey
-
-        We would also like to invite you to share your feedback about the conference.
-        Please take a few minutes to fill out this form.
-
-        {SURVEY_URL}
-
-        * Stay in touch
-
-        Get news about PyLadiesCon by following us across social media platforms, and by subscribing to our YouTube channel and RSS Feed.
-
-        - Mastodon: https://fosstodon.org/@pyladiescon
-        - BlueSky: https://bsky.app/profile/pyladiescon.bsky.social
-        - Instagram: https://instagram.com/pyladiescon
-        - LinkedIn: https://www.linkedin.com/company/pyladiescon
-        - YouTube: https://www.youtube.com/@PyLadiesGlobal
-        - RSS Feed: https://conference.pyladies.com/index.xml
-
-
-        Use our hashtags: #PyLadiesCon and #PyLadies.
-
-        PyLadiesCon Organizers
-    """)
-
-                            email_template = dedent(
-            f"""\
-            <p>
-        Dear {attendee_name},</p>
-
-
-        <p>
-        Thank you for participating at PyLadiesCon. Attached is your Certificate of Participation for
-        PyLadiesCon 2026 held from {CONFERENCE_DATES}.
-        </p>
-        <p><b>Recap</b></p>
-        <p>Check out our <a href="{RECAP_URL}">conference recap</a> for a summary of what we've accomplished at this year's conference.
-        Watch any missed talks on our <a href="{PLAYLIST_URL}">YouTube Playlist</a>.</p>
-        <p><b>Post-Conference Survey</b></p>
-        <p>We would also like to invite you to share your feedback about the conference.
-        Please take a few minutes to fill out
-        <a href="{SURVEY_URL}"><b>this form</b></a>.
-        </p>
-        <p>
-        <b>Stay in touch</b>
-</p><p>
-    Get news about PyLadiesCon by following us across social media platforms like <a href="https://fosstodon.org/@pyladiescon">Mastodon</a>,
-    <a href="https://bsky.app/profile/pyladiescon.bsky.social">Bluesky</a>,
-    <a href="https://instagram.com/pyladiescon">Instagram</a>,
-    <a href="https://www.linkedin.com/company/pyladiescon">LinkedIn</a>, and by subscribing to our <a href="https://www.youtube.com/@PyLadiesGlobal">YouTube channel</a>
-     and <a href="https://conference.pyladies.com/index.xml">RSS Feed</a>.
-
-Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
-        </p>
-        <p>
-
-        PyLadiesCon Organizers
-        </p>
-        """
-        )
+                            body_plain, email_template = certificate_email(
+                                attendee_name, "Thank you for participating at PyLadiesCon.")
                             self.send_certificate_email(f"Certificate of Attendance and Post-Conference Survey",
                                                         "PyLadiesCon Organizers",
                                                         body_plain=body_plain,
@@ -361,10 +389,16 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
             with open(f"./{self.output_dir}/{filename}", "wb") as f:
                 f.write(stream)
 
-    def generate_volunteer_speaker_certificates(self, sheet_range=None):
-        """Certificates for the rows in sheet_range (columns: name, email, role)."""
+    def generate_volunteer_speaker_certificates(self, sheet_range=None, only_range=None):
+        """Certificates for the rows in sheet_range (columns: name, email, role).
+
+        only_range limits who is processed to the email addresses found in that range.
+        The whole of sheet_range is still read, checked and merged, so those people get
+        exactly the certificate and email they would get in the full run.
+        """
         sheet_range = sheet_range or CONTRIBUTOR_SHEET_RANGE
         required("STATS_SHEETS_ID")
+        require_email_links()
         sheet = self.gsheets_service.spreadsheets()
         result = (
         sheet.values()
@@ -390,8 +424,26 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
             contributor = contributors[key]
             if contributor["name"] != name:
                 raise ValueError(f"Sheet row {row_number} has a different name for an email seen earlier")
-            if role not in contributor["roles"]:
-                contributor["roles"].append(role)
+            # A cell can list several roles separated by semicolons.
+            for one_role in (part.strip() for part in role.split(";")):
+                seen = {existing.casefold() for existing in contributor["roles"]}
+                if one_role and one_role.casefold() not in seen:
+                    contributor["roles"].append(one_role)
+        if only_range:
+            only_values = (
+                sheet.values()
+                .get(spreadsheetId=STATS_SHEETS_ID, range=only_range)
+                .execute(num_retries=GOOGLE_API_RETRIES)
+                .get("values", [])
+            )
+            only = {cell.strip().casefold() for row in only_values for cell in row if "@" in cell}
+            if not only:
+                raise ValueError(f"No email addresses found in {only_range}")
+            for missing in sorted(only - contributors.keys()):
+                print(f"WARN: {missing} is in {only_range} but not in {sheet_range}. Skipping")
+            total = len(contributors)
+            contributors = {key: value for key, value in contributors.items() if key in only}
+            print(f"Only the {len(contributors)} of {total} people listed in {only_range}.")
         for key, contributor in contributors.items():
             name, email = contributor["name"], contributor["email"]
             roles = contributor["roles"]
@@ -408,34 +460,8 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
             sent_content = "|".join([key, name, *sorted({role.casefold() for role in roles})])
             sent_id = "contributor-sent-" + hashlib.sha256(sent_content.encode()).hexdigest()[:20]
             self.generate_certificate(id, name, roles)
-            body_plain = dedent(f"""
-                                        Dear {name},
-
-
-                    Thank you for being {role} at PyLadiesCon. Attached is your Certificate of Participation for
-                    PyLadiesCon 2026 held from {CONFERENCE_DATES}.
-
-
-                    PyLadiesCon Organizers
-                """)
-
-            email_template = dedent(
-                f"""\
-                        <p>
-                    Dear {name},</p>
-
-
-                    <p>
-                    Thank you for being {role} at PyLadiesCon. Attached is your Certificate of Participation for
-                    PyLadiesCon 2026 held from {CONFERENCE_DATES}.
-                    </p>
-
-                    <p>
-
-                    PyLadiesCon Organizers
-                    </p>
-                    """
-            )
+            body_plain, email_template = certificate_email(
+                name, f"Thank you for being {role} at PyLadiesCon.")
             self.send_certificate_email(f"Thank you for being {role} at PyLadiesCon",
                                         "PyLadiesCon Organizers",
                                         body_plain=body_plain,
@@ -459,15 +485,20 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
         print(f"Generated {self.output_dir}/{id}.pdf")
         if not send:
             return
-        what = f"being {role_phrase(roles)} at" if roles else "participating at"
-        body = (f"Thank you for {what} PyLadiesCon. Attached is your Certificate of Participation for "
-                f"PyLadiesCon 2026 held from {CONFERENCE_DATES}.")
+        # Same subject and text as the real email, so the test shows what recipients get.
+        if roles:
+            subject = f"Thank you for being {role_phrase(roles)} at PyLadiesCon"
+            thanks = f"Thank you for being {role_phrase(roles)} at PyLadiesCon."
+        else:
+            subject = "Certificate of Attendance and Post-Conference Survey"
+            thanks = "Thank you for participating at PyLadiesCon."
+        body_plain, body_html = certificate_email(name, thanks)
         note = "This is a test send. Nothing was sent to anyone else."
         self.send_certificate_email(
-            "[TEST] PyLadiesCon 2026 certificate",
+            f"[TEST] {subject}",
             "PyLadiesCon Organizers",
-            body_plain=f"Dear {name},\n\n{body}\n\nPyLadiesCon Organizers\n\n[{note}]\n",
-            body_html=f"<p>Dear {name},</p><p>{body}</p><p>PyLadiesCon Organizers</p><p><i>[{note}]</i></p>",
+            body_plain=f"{body_plain}\n[{note}]\n",
+            body_html=f"{body_html}<p><i>[{note}]</i></p>",
             sender_email=SENDER_EMAIL,
             recipients=[email],
             order_id=id,
@@ -483,7 +514,17 @@ def main():
     contributors.add_argument(
         "--range", default=CONTRIBUTOR_SHEET_RANGE,
         help=f"sheet range to read, for example 'Organizers!A2:C40' in single quotes (default: {CONTRIBUTOR_SHEET_RANGE})")
-    commands.add_parser("attendees", help="certificates from Pretix orders")
+    contributors.add_argument(
+        "--only",
+        help="process only the people whose email is in this range, for example 'Organizers!B2:B'")
+    attendees = commands.add_parser("attendees", help="certificates from Pretix orders")
+    attendees.add_argument(
+        "--sample", type=int, metavar="N",
+        help="local look only: stop after N certificates of each ticket type; refuses to send")
+    for command in (contributors, attendees):
+        command.add_argument(
+            "--print-emails", action="store_true",
+            help="when emails are off, print each email that would be sent")
     test = commands.add_parser("test", help="generate one certificate and email it to one address")
     test.add_argument("--name", required=True, help="name to print on the certificate")
     test.add_argument("--email", required=True, help="the only address the test email goes to")
@@ -492,16 +533,20 @@ def main():
     test.add_argument("--no-send", action="store_true", help="only generate the PDF")
     args = parser.parse_args()
 
+    if getattr(args, "sample", None) is not None and os.environ.get("SEND_CERTIFICATE_EMAILS") == "yes":
+        parser.error("--sample is for a local look and cannot be combined with SEND_CERTIFICATE_EMAILS=yes")
     util = PyLadiesCon()
+    util.print_emails = getattr(args, "print_emails", False)
     if args.command == "test":
         util.send_test_certificate(args.name, args.email, args.role, send=not args.no_send)
         return
     sending = os.environ.get("SEND_CERTIFICATE_EMAILS") == "yes"
     print("Emails WILL be sent." if sending else "Emails are off: generating PDFs only.")
     if args.command == "attendees":
-        util.generate_certificates()
+        util.generate_certificates(sample_per_ticket=args.sample)
     else:
-        util.generate_volunteer_speaker_certificates(getattr(args, "range", None))
+        util.generate_volunteer_speaker_certificates(
+            getattr(args, "range", None), getattr(args, "only", None))
 
 
 if __name__ == "__main__":

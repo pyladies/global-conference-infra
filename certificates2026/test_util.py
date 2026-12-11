@@ -1,5 +1,7 @@
 """Offline checks; no Google authorization, Pretix requests, or email delivery."""
 import ast
+import contextlib
+import io
 import base64
 from email.message import EmailMessage
 import hashlib
@@ -77,6 +79,69 @@ class CertificateTests(unittest.TestCase):
                          'In recognition of your contribution to PyLadiesCon 2026 as a panel moderator and workshop facilitator.')
         self.assertEqual(replacements['{{issue-date}}'], 'approved issue date')
 
+    def test_contributor_email_has_the_recap_survey_and_stay_in_touch_sections(self):
+        self.util.gsheets_service = Mock()
+        self.util.gsheets_service.spreadsheets().values().get().execute.return_value = {
+            'values': [['Example Person', 'example@example.invalid', 'Organizer']]}
+        self.util.generate_certificate = Mock()
+        self.util.send_certificate_email = Mock()
+        links = dict(RECAP_URL='https://recap.invalid', PLAYLIST_URL='https://playlist.invalid',
+                     SURVEY_URL='https://survey.invalid')
+        namespace.update(links)
+        try:
+            self.util.generate_volunteer_speaker_certificates()
+        finally:
+            namespace.update(RECAP_URL='', PLAYLIST_URL='', SURVEY_URL='')
+        sent = self.util.send_certificate_email.call_args.kwargs
+        self.assertEqual(sent['attachment_name'], 'Example Person Organizer.pdf')
+        for body in (sent['body_plain'], sent['body_html']):
+            self.assertIn('Thank you for being an Organizer at PyLadiesCon.', body)
+            self.assertIn('Stay in touch', body)
+            for link in links.values():
+                self.assertIn(link, body)
+
+    def test_contributor_send_needs_the_links(self):
+        self.util.gsheets_service = Mock()
+        self.util.send_certificate_email = Mock()
+        with patch.dict(os.environ, {'SEND_CERTIFICATE_EMAILS': 'yes'}, clear=True):
+            with self.assertRaisesRegex(ValueError, 'RECAP_URL'):
+                self.util.generate_volunteer_speaker_certificates()
+        self.util.send_certificate_email.assert_not_called()
+
+    def test_semicolon_roles_are_split_and_only_limits_who_is_processed(self):
+        self.util.gsheets_service = Mock()
+        self.util.generate_certificate = Mock()
+        self.util.send_certificate_email = Mock()
+        self.util.gsheets_service.spreadsheets().values().get().execute.side_effect = [
+            {'values': [['One', 'one@example.invalid', 'Post-production; Organiser'],
+                        ['One', 'one@example.invalid', 'organiser'],
+                        ['Two', 'two@example.invalid', 'Panelist']]},
+            {'values': [['One', 'ONE@example.invalid', 'whatever'], ['Gone', 'gone@example.invalid']]}]
+        self.util.generate_volunteer_speaker_certificates('Sheet1!A2:C', 'Organizers!A2:C')
+        self.util.generate_certificate.assert_called_once()
+        self.assertEqual(self.util.generate_certificate.call_args.args[1:],
+                         ('One', ['Post-production', 'Organiser']))
+        sent = self.util.send_certificate_email.call_args.kwargs
+        self.assertEqual(sent['recipients'], ['one@example.invalid'])
+        self.assertIn('Thank you for being a Post-production and an Organiser at PyLadiesCon.',
+                      sent['body_plain'])
+
+    def test_attendee_sample_stops_after_n_per_ticket_type(self):
+        def order(code, item):
+            return dict(testmode=False, status='p', email='buyer@example.invalid', payments=[{'state': 'confirmed'}],
+                        positions=[dict(item=item, order=code, positionid=1, attendee_name='Example',
+                                        attendee_email='a@example.invalid')])
+        self.util.pretix_wrapper = Mock()
+        self.util.pretix_wrapper.get_orders.return_value = iter(
+            [order('G1', 1), order('G2', 1), order('S1', 2), order('P1', 3), order('NEVER', 1)])
+        self.util.generate_certificate = Mock()
+        self.util.send_certificate_email = Mock()
+        ids = {'ITEM_ID_GENERAL_TICKET': '1', 'ITEM_ID_SPEAKER_TICKET': '2', 'ITEM_ID_SPONSOR_TICKET': '3'}
+        with patch.dict(os.environ, ids, clear=True):
+            self.util.generate_certificates(sample_per_ticket=1)
+        self.assertEqual([call.args[0] for call in self.util.generate_certificate.call_args_list],
+                         ['G1-1', 'S1-1', 'P1-1'])
+
     def test_attachment_filename(self):
         attachment_filename = namespace['attachment_filename']
         self.assertEqual(attachment_filename('Example Person', 'Speaker, Volunteer'),
@@ -88,6 +153,8 @@ class CertificateTests(unittest.TestCase):
         self.assertEqual(role_phrase(['Speaker', 'Volunteer']), 'a Speaker and a Volunteer')
         self.assertEqual(role_phrase(['Volunteer at Django Girls']), 'a Volunteer at Django Girls')
         self.assertEqual(role_phrase(['MC']), 'an MC')
+        self.assertEqual(role_phrase(['Honoured contributor', 'University liaison', 'Uninvited guest']),
+                         'an Honoured contributor, a University liaison, and an Uninvited guest')
         self.assertEqual(role_phrase(['PyLadies organizer']), 'a PyLadies organizer')
         self.assertEqual(role_phrase(['Infrastructure Lead', 'Program Co-Lead', 'Keynote Speaker']),
                          'an Infrastructure Lead, a Program Co-Lead, and a Keynote Speaker')
@@ -235,6 +302,27 @@ class CertificateTests(unittest.TestCase):
                          'Example Attendee.pdf')
         self.assertEqual(self.util.send_certificate_email.call_args.kwargs['recipients'],
                          ['buyer@example.invalid'])
+
+    def test_print_emails_shows_the_email_without_sending(self):
+        self.util.gmail_service = Mock()
+        self.util.print_emails = True
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            previous = os.getcwd()
+            try:
+                os.chdir(directory)
+                with patch.dict(os.environ, {}, clear=True), contextlib.redirect_stdout(output):
+                    self.util.send_certificate_email('The subject', 'Sender', 'The plain body',
+                                                     '<p>html</p>', 'sender@example.invalid',
+                                                     ['a@example.invalid'], 'file-id',
+                                                     attachment_name='Example Speaker.pdf')
+                self.assertFalse(Path('email_sent_certificates.txt').exists())
+            finally:
+                os.chdir(previous)
+        self.util.gmail_service.users.assert_not_called()
+        for expected in ('NOT SENT', 'To: a@example.invalid', 'Subject: The subject',
+                         'Attachment: Example Speaker.pdf', 'The plain body'):
+            self.assertIn(expected, output.getvalue())
 
     def test_email_is_disabled_by_default(self):
         self.util.gmail_service = Mock()

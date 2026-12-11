@@ -14,13 +14,15 @@ if it lacks Sheets read access.
 
 Set these environment variables to approved values before running:
 
-- `GSLIDES_TEMPLATE_ID`: approved 2026 Google Slides template ID. It must contain
+- `GSLIDES_TEMPLATE_ID`: defaults to the supplied 2026 Google Slides template
+  (`13D3GAect6Ssy1jCi09LF7RMxgAuuH9bkrKXwe2kQ4-o`). It must contain
   `{{attendee-name}}`, `{{certificate-text}}`, and `{{issue-date}}`.
 - `STATS_SHEETS_ID`: contributor spreadsheet ID. The existing
   `Certificate generation!A2:D200` range is retained: name, email, role,
   optional fourth column. Extend the range if the approved list exceeds it.
-- `CONFERENCE_DATES`: exact approved 2026 conference date text.
-- `ISSUE_DATE`: approved certificate issue date text.
+- `CONFERENCE_DATES`: exact conference date text, `5-7 December 2026`
+  (used verbatim in the certificate and email text).
+- `ISSUE_DATE`: defaults to `12 December 2026`, matching the approved PDF samples.
 - `GDRIVE_CERTIFICATES_FOLDER`: optional destination folder ID for copied slides.
 
 For Pretix attendance certificates, also set `PRETIX_API_TOKEN`,
@@ -29,32 +31,31 @@ For Pretix attendance certificates, also set `PRETIX_API_TOKEN`,
 No 2024 event or ticket IDs are reused. The original confirmed-payment and
 non-test-order filtering is retained.
 
-## Generate and review
+The attendee email (only used when sending is enabled) includes Recap and
+Post-Conference Survey sections. Their links default to the 2026 recap, survey
+and YouTube playlist and can be overridden with `RECAP_URL`, `SURVEY_URL` and
+`PLAYLIST_URL`. Open all three links before any delivery.
 
-`python util.py` uses the contributor Sheets workflow. Repeated rows with the
-same email (case insensitive) produce one certificate with the combined roles
-in first-seen order. A row can already contain combined role text. Conflicting
-names or incomplete rows stop processing for review. Review the approved sheet
-for duplicate people using different emails before generating.
-
-The original `generate_certificates()` method remains available for Pretix.
-Neither workflow sends email by default. The original Gmail delivery method is
-retained behind an explicit `SEND_CERTIFICATE_EMAILS=yes` setting for a separately
-authorized future delivery. Do not set it during generation or review.
-
-PDFs are saved to local `certificates/`. Existing PDFs are skipped, as in 2024;
-remove an outdated local PDF before regenerating changed text. Google Slides
-copies remain in Drive. Inspect the exported PDFs against the approved design
-and wording before any future delivery.
-
-Private CSVs, PDFs, OAuth files, environment files, output directories, and the
-original email delivery log are ignored by git. Keep other private inputs and
-custom delivery logs outside the checkout. Do not add contributor lists to a PR.
+## Changes made
+- certificate adapted to theme
+- contributors with multiple roles will receive only 1 single 
 
 ## Still needed
 
-The approved Slides and Sheets IDs, exact conference and issue dates, Google
-OAuth credentials, and all 2026 Pretix configuration have not been supplied.
-Live generation and delivery have not been run. The certificate body currently
-recognizes the combined contributor roles and conference dates; compare it to
-the approved wording when the template is available.
+Live generation and delivery have not been run. Remaining steps:
+
+- Create or obtain the Google OAuth `credentials.json` (Desktop app client with
+  the Drive, Slides, Sheets and Gmail APIs enabled), keep it local, and sign in
+  with an account that can open the contributor sheet and the Slides template.
+- Set `STATS_SHEETS_ID` (shared privately, not stored in the repo) and confirm
+  the sheet has a `Certificate generation` tab with name, email and role in
+  columns A to C, and a header in row 1.
+- For attendee certificates, set the 2026 Pretix configuration. `__main__` only
+  runs the contributor workflow; `generate_certificates()` must be called
+  separately until a command-line switch is added.
+- Decide whether people who are both contributors and attendees get one
+  certificate or two. Nothing currently de-duplicates across the two sources.
+- Open the recap, survey and playlist links, and check the generated PDFs
+  before enabling email delivery.
+
+

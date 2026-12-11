@@ -35,7 +35,7 @@ class CertificateTests(unittest.TestCase):
         self.util.generate_volunteer_speaker_certificates()
         self.util.generate_certificate.assert_called_once()
         self.assertEqual(self.util.generate_certificate.call_args.args[1:],
-                         ('Example Person', 'Speaker, Volunteer'))
+                         ('Example Person', 'Speaker and Volunteer'))
 
     def test_rejects_conflicting_names_before_generation(self):
         self.util.gsheets_service = Mock()
@@ -56,7 +56,7 @@ class CertificateTests(unittest.TestCase):
             previous = os.getcwd()
             try:
                 os.chdir(directory)
-                self.util.generate_certificate('test', 'Example', 'Speaker, Volunteer')
+                self.util.generate_certificate('test', 'Example', 'panel moderator and workshop facilitator')
                 self.assertEqual(Path('certificates/test.pdf').read_bytes(), b'test PDF')
             finally:
                 os.chdir(previous)
@@ -64,8 +64,8 @@ class CertificateTests(unittest.TestCase):
         replacements = {r['replaceAllText']['containsText']['text']:
                         r['replaceAllText']['replaceText'] for r in requests}
         self.assertEqual(set(replacements), {'{{attendee-name}}', '{{certificate-text}}', '{{issue-date}}'})
-        self.assertIn('Speaker, Volunteer', replacements['{{certificate-text}}'])
-        self.assertIn('approved dates', replacements['{{certificate-text}}'])
+        self.assertEqual(replacements['{{certificate-text}}'],
+                         'In recognition of your contribution to PyLadiesCon 2026 as a panel moderator and workshop facilitator.')
         self.assertEqual(replacements['{{issue-date}}'], 'approved issue date')
 
     def test_email_is_disabled_by_default(self):

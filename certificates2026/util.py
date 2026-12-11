@@ -23,13 +23,19 @@ SCOPES = ["https://www.googleapis.com/auth/drive",
           ]
 # Supply approved 2026 values through the environment; never commit credentials.
 PRETIX_API_TOKEN = os.environ.get("PRETIX_API_TOKEN", "")
-GSLIDES_TEMPLATE_ID = os.environ.get("GSLIDES_TEMPLATE_ID", "")
+GSLIDES_TEMPLATE_ID = os.environ.get(
+    "GSLIDES_TEMPLATE_ID", "13D3GAect6Ssy1jCi09LF7RMxgAuuH9bkrKXwe2kQ4-o"
+)
 GDRIVE_CERTIFICATES_FOLDER = os.environ.get("GDRIVE_CERTIFICATES_FOLDER", "")
 STATS_SHEETS_ID = os.environ.get("STATS_SHEETS_ID", "")
 PRETIX_ORGANIZER = os.environ.get("PRETIX_ORGANIZER", "")
 PRETIX_EVENT = os.environ.get("PRETIX_EVENT", "")
 CONFERENCE_DATES = os.environ.get("CONFERENCE_DATES", "")
-ISSUE_DATE = os.environ.get("ISSUE_DATE", "")
+ISSUE_DATE = os.environ.get("ISSUE_DATE", "12 December 2026")
+# Links for the attendee email; only needed when SEND_CERTIFICATE_EMAILS=yes.
+RECAP_URL = os.environ.get("RECAP_URL", "https://conference.pyladies.com/2026-pyladiescon-recap/")
+PLAYLIST_URL = os.environ.get("PLAYLIST_URL", "https://youtube.com/playlist?list=PLCxlbF_Ba-ns")
+SURVEY_URL = os.environ.get("SURVEY_URL", "https://2026.conference.pyladies.com/survey/")
 
 
 def required(name):
@@ -148,6 +154,9 @@ class PyLadiesCon:
             f.write("\n")
 
     def generate_certificates(self):
+        if os.environ.get("SEND_CERTIFICATE_EMAILS") == "yes":
+            for name in ("RECAP_URL", "PLAYLIST_URL", "SURVEY_URL"):
+                required(name)
 
         response = self.pretix_wrapper.get_orders()
         for order in response:
@@ -173,6 +182,24 @@ class PyLadiesCon:
 
         Thank you for participating at PyLadiesCon. Attached is your Certificate of Participation for
         PyLadiesCon 2026 held from {CONFERENCE_DATES}.
+
+        * Recap
+
+        Check out our conference recap for a summary of what we've accomplished at this year's conference.
+
+        {RECAP_URL}
+
+        Watch any missed talks on our YouTube Playlist.
+
+        {PLAYLIST_URL}
+
+
+        * Post-Conference Survey
+
+        We would also like to invite you to share your feedback about the conference.
+        Please take a few minutes to fill out this form.
+
+        {SURVEY_URL}
 
         * Stay in touch
 
@@ -201,6 +228,14 @@ class PyLadiesCon:
         Thank you for participating at PyLadiesCon. Attached is your Certificate of Participation for
         PyLadiesCon 2026 held from {CONFERENCE_DATES}.
         </p>
+        <p><b>Recap</b></p>
+        <p>Check out our <a href="{RECAP_URL}">conference recap</a> for a summary of what we've accomplished at this year's conference.
+        Watch any missed talks on our <a href="{PLAYLIST_URL}">YouTube Playlist</a>.</p>
+        <p><b>Post-Conference Survey</b></p>
+        <p>We would also like to invite you to share your feedback about the conference.
+        Please take a few minutes to fill out
+        <a href="{SURVEY_URL}"><b>this form</b></a>.
+        </p>
         <p>
         <b>Stay in touch<b>
 </p><p>
@@ -218,7 +253,7 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
         </p>
         """
         )
-                            self.send_certificate_email(f"Certificate of Attendance",
+                            self.send_certificate_email(f"Certificate of Attendance and Post-Conference Survey",
                                                         "PyLadiesCon Organizers",
                                                         body_plain=body_plain,
                                                         body_html=email_template, sender_email="pyladiescon@pyladies.com",
@@ -246,10 +281,17 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
                     }
                 },
             ]
-            certificate_text = (
-                f"In recognition of your contribution as {attendee_role} at "
-                if attendee_role else "For participating in "
-            ) + f"PyLadiesCon 2026, held {CONFERENCE_DATES}."
+            if attendee_role:
+                role_text = attendee_role[0].lower() + attendee_role[1:]
+                if not role_text.startswith(("a ", "an ")):
+                    article = "an" if role_text[0] in "aeiou" else "a"
+                    role_text = f"{article} {role_text}"
+                certificate_text = (
+                    "In recognition of your contribution to PyLadiesCon 2026 "
+                    f"as {role_text}."
+                )
+            else:
+                certificate_text = f"For participating in PyLadiesCon 2026, held {CONFERENCE_DATES}."
             for placeholder, value in (("certificate-text", certificate_text),
                                        ("issue-date", ISSUE_DATE)):
                 requests.append({"replaceAllText": {
@@ -288,7 +330,10 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
                 contributor["roles"].append(role)
         for key, contributor in contributors.items():
             name, email = contributor["name"], contributor["email"]
-            role = ", ".join(contributor["roles"])
+            roles = contributor["roles"]
+            role = (roles[0] if len(roles) == 1 else
+                    " and ".join(roles) if len(roles) == 2 else
+                    ", ".join(roles[:-1]) + ", and " + roles[-1])
             id = "contributor-" + hashlib.sha256(key.encode()).hexdigest()[:20]
             self.generate_certificate(id, name, role)
             body_plain = dedent(f"""

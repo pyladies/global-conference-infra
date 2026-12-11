@@ -18,8 +18,8 @@ Set these environment variables to approved values before running:
   (`13D3GAect6Ssy1jCi09LF7RMxgAuuH9bkrKXwe2kQ4-o`). It must contain
   `{{attendee-name}}`, `{{certificate-text}}`, and `{{issue-date}}`.
 - `STATS_SHEETS_ID`: contributor spreadsheet ID. The existing
-  `Certificate generation!A2:D200` range is retained: name, email, role,
-  optional fourth column. Extend the range if the approved list exceeds it.
+  `Certificate generation!A2:D` range is read to the last row: name, email,
+  role, optional fourth column. Use `--range` to read other rows or another tab.
 - `CONFERENCE_DATES`: exact conference date text, `5-7 December 2026`
   (used verbatim in the certificate and email text).
 - `ISSUE_DATE`: defaults to `12 December 2026`, matching the approved PDF samples.
@@ -43,6 +43,7 @@ address is a group, so sign in as an account that has it under Gmail
 ## Commands
 
     python util.py                # contributor certificates from the sheet
+    python util.py contributors --range 'Organizers!A2:C40'   # only those rows
     python util.py attendees      # attendee certificates from Pretix
     python util.py test ...       # one certificate, emailed to one address
 
@@ -74,11 +75,10 @@ Live generation and delivery have not been run. Remaining steps:
 - Set `STATS_SHEETS_ID` (shared privately, not stored in the repo) and confirm
   the sheet has a `Certificate generation` tab with name, email and role in
   columns A to C, and a header in row 1.
-- For attendee certificates, set the 2026 Pretix configuration. `__main__` only
-  runs the contributor workflow; `generate_certificates()` must be called
-  separately until a command-line switch is added.
-- Decide whether people who are both contributors and attendees get one
-  certificate or two. Nothing currently de-duplicates across the two sources.
+- For attendee certificates, set the 2026 Pretix configuration and run
+  `python util.py attendees`.
+- People who are both contributors and attendees get two certificates, one from
+  each run. This is accepted; nothing de-duplicates across the two sources.
 - Open the recap, survey and playlist links, and check the generated PDFs
   before enabling email delivery.
 

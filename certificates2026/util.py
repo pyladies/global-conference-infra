@@ -5,7 +5,6 @@ import os
 import os.path
 import hashlib
 import re
-import sys
 
 from textwrap import dedent
 from google.auth.transport.requests import Request
@@ -42,6 +41,12 @@ PLAYLIST_URL = os.environ.get("PLAYLIST_URL", "")
 SURVEY_URL = os.environ.get("SURVEY_URL", "https://2026.conference.pyladies.com/survey/")
 # Sign in as an account that has this address under Gmail "Send mail as",
 # otherwise Gmail replaces it with the signed-in address.
+CONTRIBUTOR_SHEET_RANGE = "Certificate generation!A2:D"
+# File name recipients see on the attached PDF.
+ATTACHMENT_FILENAME = "PyLadiesCon 2026 Certificate.pdf"
+# Retries for rate limits and server errors on Drive, Slides and Sheets calls.
+# The Gmail send is not retried, so a lost response cannot send an email twice.
+GOOGLE_API_RETRIES = 3
 SENDER_EMAIL = os.environ.get("SENDER_EMAIL", "pyladiescon@pyladies.com")
 
 
@@ -59,24 +64,20 @@ def ticket_id(name):
     return int(value)
 
 def role_phrase(roles):
-    """Turn ["Speaker", "MC"] into "a speaker and an MC" for use mid-sentence.
+    """Turn ["Speaker", "MC"] into "a Speaker and an MC" for use mid-sentence.
 
-    Plain capitalised words are lowercased; acronyms and mixed-case names such as
-    "MC" or "PyLadies" are kept as written. Each role gets its own article.
+    Roles keep the casing they have in the sheet, so names such as "Django Girls"
+    survive. Each role gets its own article.
     """
     if isinstance(roles, str):
         roles = [roles]
     phrases = []
     for role in roles:
-        text = re.sub(
-            r"[A-Za-z]+",
-            lambda m: m.group().lower() if m.group()[1:].islower() and m.group()[0].isupper() else m.group(),
-            role.strip(),
-        )
+        text = role.strip()
         if not text.lower().startswith(("a ", "an ")):
             first_word = re.match(r"[A-Za-z]*", text).group()
-            if len(first_word) > 1 and first_word.isupper():
-                # Acronyms are read letter by letter: "an MC", "a PSF".
+            if 1 < len(first_word) <= 4 and first_word.isupper():
+                # Short all-caps words are read letter by letter: "an MC", "a PSF".
                 article = "an" if first_word[0] in "AEFHILMNORSX" else "a"
             else:
                 article = "an" if text[:1].lower() in "aeiou" else "a"
@@ -147,21 +148,23 @@ class PyLadiesCon:
         if GDRIVE_CERTIFICATES_FOLDER:
             body["parents"] = [GDRIVE_CERTIFICATES_FOLDER]
         drive_response = (
-            self.gdrive_service.files().copy(fileId=presentation_id, body=body).execute()
+            self.gdrive_service.files().copy(fileId=presentation_id, body=body).execute(num_retries=GOOGLE_API_RETRIES)
         )
         presentation_copy_id = drive_response.get("id")
         return presentation_copy_id
 
-    def send_certificate_email(self, subject, sender_name, body_plain, body_html, sender_email, recipients, order_id, log_file=None):
+    def send_certificate_email(self, subject, sender_name, body_plain, body_html, sender_email, recipients, order_id, log_file=None, log_id=None):
         # Explicit opt-in preserves the original delivery workflow without sending by default.
         if not self.test_mode and os.environ.get("SEND_CERTIFICATE_EMAILS") != "yes":
             return
         LOG_FILE = log_file or "email_sent_certificates.txt"
+        # order_id names the PDF; log_id is what marks a recipient as already emailed.
+        log_id = log_id or order_id
 
         if not self.test_mode and Path(LOG_FILE).exists():
             with open(LOG_FILE, "r") as rf:
                 # Whole-line match: "ABCDE-1" must not be found inside "ABCDE-10".
-                if order_id in rf.read().splitlines():
+                if log_id in rf.read().splitlines():
                     print("WARN: An email was sent to that address already. Skipping")
                     return
 
@@ -171,7 +174,7 @@ class PyLadiesCon:
 
         with open(f"./{self.output_dir}/{order_id}.pdf","rb") as f:
             content = f.read()
-            message.add_attachment(content, maintype="application", subtype="pdf", filename=f"{order_id}.pdf")
+            message.add_attachment(content, maintype="application", subtype="pdf", filename=ATTACHMENT_FILENAME)
 
 
         message["Subject"] = subject
@@ -194,7 +197,7 @@ class PyLadiesCon:
 
         # Register who gets the email in case of emergency
         with open(LOG_FILE, "a") as f:
-            f.write(order_id)
+            f.write(log_id)
             f.write("\n")
 
     def generate_certificates(self):
@@ -335,7 +338,7 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
             }} for placeholder, value in replacements]
             body = {"requests": requests}
             response = self.gslides_service.presentations().batchUpdate(presentationId=presentation_id,
-                                                                        body=body).execute()
+                                                                        body=body).execute(num_retries=GOOGLE_API_RETRIES)
             # A placeholder that is not in the template would be exported as literal text.
             missing = [
                 "{{" + placeholder + "}}"
@@ -343,20 +346,24 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
                 if not reply.get("replaceAllText", {}).get("occurrencesChanged")
             ]
             if missing or len(response.get("replies", [])) != len(replacements):
+                # Do not leave the half-filled copy behind in Drive.
+                self.gdrive_service.files().delete(fileId=presentation_id).execute(num_retries=GOOGLE_API_RETRIES)
                 raise ValueError(
                     f"Template {GSLIDES_TEMPLATE_ID} is missing placeholders: {', '.join(missing) or 'unknown'}"
                 )
-            stream = self.gdrive_service.files().export(fileId=presentation_id, mimeType="application/pdf").execute()
+            stream = self.gdrive_service.files().export(fileId=presentation_id, mimeType="application/pdf").execute(num_retries=GOOGLE_API_RETRIES)
             with open(f"./{self.output_dir}/{filename}", "wb") as f:
                 f.write(stream)
 
-    def generate_volunteer_speaker_certificates(self):
+    def generate_volunteer_speaker_certificates(self, sheet_range=None):
+        """Certificates for the rows in sheet_range (columns: name, email, role)."""
+        sheet_range = sheet_range or CONTRIBUTOR_SHEET_RANGE
         required("STATS_SHEETS_ID")
         sheet = self.gsheets_service.spreadsheets()
         result = (
         sheet.values()
-        .get(spreadsheetId=STATS_SHEETS_ID, range="Certificate generation!A2:D200")
-        .execute()
+        .get(spreadsheetId=STATS_SHEETS_ID, range=sheet_range)
+        .execute(num_retries=GOOGLE_API_RETRIES)
     )
         values = result.get("values", [])
         # Merge repeated contributor rows by email, retaining all listed roles.
@@ -367,6 +374,8 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
             if len(row) < 3 or not all(value.strip() for value in row[:3]):
                 raise ValueError(f"Sheet row {row_number} needs a name, email and role")
             name, email, role = (value.strip() for value in row[:3])
+            if "@" not in email or "@" in name:
+                raise ValueError(f"Sheet row {row_number}: expected name, email, role in that order")
             key = email.casefold()
             if key not in contributors:
                 contributors[key] = {"name": name, "email": email, "roles": []}
@@ -379,10 +388,14 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
             name, email = contributor["name"], contributor["email"]
             roles = contributor["roles"]
             role = role_phrase(roles)
-            # The id covers name and roles, so a corrected sheet row gets a new PDF
+            print(f"{name} <{email}>: {role}")
+            # The PDF name covers name and roles, so a corrected sheet row gets a new PDF
             # instead of silently reusing the one generated before the correction.
+            # The sent log is keyed on the email alone: one email per person, even if
+            # the sheet is edited or re-sorted after a send.
             content = "|".join([key, name, *roles])
             id = "contributor-" + hashlib.sha256(content.encode()).hexdigest()[:20]
+            sent_id = "contributor-" + hashlib.sha256(key.encode()).hexdigest()[:20]
             self.generate_certificate(id, name, roles)
             body_plain = dedent(f"""
                                         Dear {name},
@@ -417,7 +430,7 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
                                         body_plain=body_plain,
                                         body_html=email_template, sender_email=SENDER_EMAIL,
                                         recipients=[email],
-                                        order_id=id)
+                                        order_id=id, log_id=sent_id)
 
 
     def send_test_certificate(self, name, email, roles=None, send=True):
@@ -428,6 +441,7 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
         """
         self.test_mode = True
         self.output_dir = "certificates_test"
+        roles = [role for role in (roles or []) if role.strip()]
         id = "test-" + hashlib.sha256("|".join([email, name, *(roles or [])]).encode()).hexdigest()[:12]
         self.generate_certificate(id, name, roles)
         print(f"Generated {self.output_dir}/{id}.pdf")
@@ -451,7 +465,11 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
 def main():
     parser = argparse.ArgumentParser(description="PyLadiesCon 2026 certificates")
     commands = parser.add_subparsers(dest="command")
-    commands.add_parser("contributors", help="certificates from the contributor sheet (the default)")
+    contributors = commands.add_parser(
+        "contributors", help="certificates from the contributor sheet (the default)")
+    contributors.add_argument(
+        "--range", default=CONTRIBUTOR_SHEET_RANGE,
+        help=f"sheet range to read, for example 'Organizers!A2:C40' in single quotes (default: {CONTRIBUTOR_SHEET_RANGE})")
     commands.add_parser("attendees", help="certificates from Pretix orders")
     test = commands.add_parser("test", help="generate one certificate and email it to one address")
     test.add_argument("--name", required=True, help="name to print on the certificate")
@@ -467,7 +485,9 @@ def main():
     elif args.command == "attendees":
         util.generate_certificates()
     else:
-        util.generate_volunteer_speaker_certificates()
+        sending = os.environ.get("SEND_CERTIFICATE_EMAILS") == "yes"
+        print("Emails WILL be sent." if sending else "Emails are off: generating PDFs only.")
+        util.generate_volunteer_speaker_certificates(getattr(args, "range", None))
 
 
 if __name__ == "__main__":

@@ -16,6 +16,8 @@ from unittest.mock import Mock, patch
 tree = ast.parse(Path(__file__).with_name('util.py').read_text())
 namespace = dict(os=os, Path=Path, hashlib=hashlib, dedent=dedent, re=re, base64=base64,
                  EmailMessage=EmailMessage, SENDER_EMAIL='sender@example.invalid',
+                 CONTRIBUTOR_SHEET_RANGE='Certificate generation!A2:D',
+                 ATTACHMENT_FILENAME='PyLadiesCon 2026 Certificate.pdf', GOOGLE_API_RETRIES=0,
                  RECAP_URL='', PLAYLIST_URL='', SURVEY_URL='')
 exec(compile(ast.Module(body=[node for node in tree.body
     if isinstance(node, (ast.ClassDef, ast.FunctionDef))], type_ignores=[]),
@@ -77,11 +79,12 @@ class CertificateTests(unittest.TestCase):
 
     def test_role_phrase(self):
         role_phrase = namespace['role_phrase']
-        self.assertEqual(role_phrase(['Speaker', 'Volunteer']), 'a speaker and a volunteer')
+        self.assertEqual(role_phrase(['Speaker', 'Volunteer']), 'a Speaker and a Volunteer')
+        self.assertEqual(role_phrase(['Volunteer at Django Girls']), 'a Volunteer at Django Girls')
         self.assertEqual(role_phrase(['MC']), 'an MC')
         self.assertEqual(role_phrase(['PyLadies organizer']), 'a PyLadies organizer')
         self.assertEqual(role_phrase(['Infrastructure Lead', 'Program Co-Lead', 'Keynote Speaker']),
-                         'an infrastructure lead, a program co-lead, and a keynote speaker')
+                         'an Infrastructure Lead, a Program Co-Lead, and a Keynote Speaker')
 
     def test_missing_template_placeholder_stops_before_export(self):
         self.util.gslides_service = Mock()
@@ -113,6 +116,36 @@ class CertificateTests(unittest.TestCase):
         self.util.generate_certificate.reset_mock()
         self.util.generate_volunteer_speaker_certificates()
         self.assertNotEqual(first_id, self.util.generate_certificate.call_args.args[0])
+        # The sent-log key stays the same, so the person is not emailed twice.
+        log_ids = {call.kwargs['log_id'] for call in self.util.send_certificate_email.call_args_list}
+        self.assertEqual(len(log_ids), 1)
+
+    def test_test_command_sends_to_one_address_and_leaves_the_log_alone(self):
+        self.util.gmail_service = Mock()
+        self.util.gslides_service = Mock()
+        self.util.gdrive_service = Mock()
+        self.util.copy_presentation = Mock(return_value='copied-slide')
+        self.util.gdrive_service.files().export().execute.return_value = b'test PDF'
+        self.util.gslides_service.presentations().batchUpdate().execute.return_value = {
+            'replies': [{'replaceAllText': {'occurrencesChanged': 1}}] * 3}
+        with tempfile.TemporaryDirectory() as directory:
+            previous = os.getcwd()
+            try:
+                os.chdir(directory)
+                Path('email_sent_certificates.txt').write_text('existing\n')
+                with patch.dict(os.environ, {}, clear=True):
+                    self.util.send_test_certificate('Example', 'me@example.invalid', ['Speaker', ' '])
+                self.assertEqual(Path('email_sent_certificates.txt').read_text(), 'existing\n')
+                self.assertEqual(len(list(Path('certificates_test').glob('*.pdf'))), 1)
+                self.assertFalse(Path('certificates').exists())
+            finally:
+                os.chdir(previous)
+        send = self.util.gmail_service.users().messages().send
+        send.assert_called_once()
+        raw = base64.urlsafe_b64decode(send.call_args.kwargs['body']['raw']).decode()
+        self.assertIn('To: me@example.invalid', raw)
+        self.assertIn('Subject: [TEST]', raw)
+        self.assertIn('filename="PyLadiesCon 2026 Certificate.pdf"', raw)
 
     def test_sent_log_matches_whole_lines_only(self):
         self.util.gmail_service = Mock()

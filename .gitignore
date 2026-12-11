@@ -1,0 +1,10 @@
+# Private certificate inputs, generated documents, and local Google authorization.
+*.csv
+*.pdf
+**/credentials.json
+**/token.json
+**/.env
+**/.env.*
+**/email_sent_certificates.txt
+**/certificates/
+**/__pycache__/

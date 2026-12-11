@@ -53,8 +53,9 @@ address is a group, so sign in as an account that has it under Gmail
 
 `contributors` and `attendees` only generate PDFs unless `SEND_CERTIFICATE_EMAILS=yes`
 is set; they print which mode they are in at the start. Add `--print-emails` to
-also print each email that would be sent (recipient, subject, attachment name
-and text) while emails are off.
+print each email that would be sent (recipient, subject, attachment name
+and text). Nothing is sent while that flag is set, even with
+`SEND_CERTIFICATE_EMAILS=yes`.
 
 Each certificate is emailed once and recorded in `email_sent_certificates.txt`.
 A contributor is emailed again only when the certificate is different: a corrected

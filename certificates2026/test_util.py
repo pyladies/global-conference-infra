@@ -324,6 +324,43 @@ class CertificateTests(unittest.TestCase):
                          'Attachment: Example Speaker.pdf', 'The plain body'):
             self.assertIn(expected, output.getvalue())
 
+    def test_print_emails_wins_over_the_send_switch(self):
+        self.util.gmail_service = Mock()
+        self.util.print_emails = True
+        output = io.StringIO()
+        with patch.dict(os.environ, {'SEND_CERTIFICATE_EMAILS': 'yes'}, clear=True), \
+                contextlib.redirect_stdout(output):
+            self.util.send_certificate_email('The subject', 'Sender', 'The plain body', '<p>html</p>',
+                                             'sender@example.invalid', ['a@example.invalid'], 'file-id')
+        self.util.gmail_service.users.assert_not_called()
+        self.assertIn('NOT SENT', output.getvalue())
+
+    def test_sample_refuses_to_send_and_needs_a_positive_number(self):
+        self.util.pretix_wrapper = Mock()
+        self.util.generate_certificate = Mock()
+        with patch.dict(os.environ, {'SEND_CERTIFICATE_EMAILS': 'yes'}, clear=True):
+            with self.assertRaisesRegex(ValueError, 'cannot send'):
+                self.util.generate_certificates(sample_per_ticket=1)
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, '1 or more'):
+                self.util.generate_certificates(sample_per_ticket=0)
+        self.util.pretix_wrapper.get_orders.assert_not_called()
+        self.util.generate_certificate.assert_not_called()
+
+    def test_blank_only_range_and_semicolon_only_role_are_rejected(self):
+        self.util.gsheets_service = Mock()
+        get = self.util.gsheets_service.spreadsheets().values().get().execute
+        self.util.generate_certificate = Mock()
+        self.util.send_certificate_email = Mock()
+        get.return_value = {'values': [['One', 'one@example.invalid', 'Speaker']]}
+        with self.assertRaisesRegex(ValueError, '--only needs a sheet range'):
+            self.util.generate_volunteer_speaker_certificates('Sheet1!A2:C', '')
+        get.return_value = {'values': [['One', 'one@example.invalid', ' ; ']]}
+        with self.assertRaisesRegex(ValueError, 'Sheet row 2 needs a role'):
+            self.util.generate_volunteer_speaker_certificates('Sheet1!A2:C')
+        self.util.generate_certificate.assert_not_called()
+        self.util.send_certificate_email.assert_not_called()
+
     def test_email_is_disabled_by_default(self):
         self.util.gmail_service = Mock()
         with patch.dict(os.environ, {}, clear=True):

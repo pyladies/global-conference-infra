@@ -236,18 +236,20 @@ class PyLadiesCon:
         return presentation_copy_id
 
     def send_certificate_email(self, subject, sender_name, body_plain, body_html, sender_email, recipients, order_id, log_file=None, log_id=None, attachment_name=None):
+        # Printing wins over sending, so a preview never emails anyone.
+        if self.print_emails and not self.test_mode:
+            print("-" * 72)
+            print("NOT SENT. This is the email that would be sent:")
+            print(f"From: {sender_name} <{sender_email}>")
+            print(f"To: {', '.join(recipients)}")
+            print(f"Subject: {subject}")
+            print(f"Attachment: {attachment_name or order_id + '.pdf'}")
+            print()
+            print(body_plain.strip())
+            print("-" * 72)
+            return
         # Explicit opt-in preserves the original delivery workflow without sending by default.
         if not self.test_mode and os.environ.get("SEND_CERTIFICATE_EMAILS") != "yes":
-            if self.print_emails:
-                print("-" * 72)
-                print("NOT SENT. This is the email that would be sent:")
-                print(f"From: {sender_name} <{sender_email}>")
-                print(f"To: {', '.join(recipients)}")
-                print(f"Subject: {subject}")
-                print(f"Attachment: {attachment_name or order_id + '.pdf'}")
-                print()
-                print(body_plain.strip())
-                print("-" * 72)
             return
         LOG_FILE = log_file or "email_sent_certificates.txt"
         # order_id names the PDF; log_id is what marks a recipient as already emailed.
@@ -298,6 +300,12 @@ class PyLadiesCon:
         sample_per_ticket stops after that many certificates of each ticket type,
         for a quick local look without going through every order.
         """
+        if sample_per_ticket is not None:
+            if sample_per_ticket < 1:
+                raise ValueError("The sample size must be 1 or more")
+            if os.environ.get("SEND_CERTIFICATE_EMAILS") == "yes" and not self.print_emails:
+                raise ValueError("A sample run is a local look and cannot send emails: "
+                                 "unset SEND_CERTIFICATE_EMAILS")
         require_email_links()
         tickets = {ticket_id(name): label for name, label in (
             ("ITEM_ID_GENERAL_TICKET", "general"), ("ITEM_ID_SPEAKER_TICKET", "speaker"),
@@ -425,11 +433,16 @@ class PyLadiesCon:
             if contributor["name"] != name:
                 raise ValueError(f"Sheet row {row_number} has a different name for an email seen earlier")
             # A cell can list several roles separated by semicolons.
-            for one_role in (part.strip() for part in role.split(";")):
+            row_roles = [part.strip() for part in role.split(";") if part.strip()]
+            if not row_roles:
+                raise ValueError(f"Sheet row {row_number} needs a role")
+            for one_role in row_roles:
                 seen = {existing.casefold() for existing in contributor["roles"]}
-                if one_role and one_role.casefold() not in seen:
+                if one_role.casefold() not in seen:
                     contributor["roles"].append(one_role)
-        if only_range:
+        if only_range is not None:
+            if not only_range.strip():
+                raise ValueError("--only needs a sheet range, for example 'Organizers!B2:B'")
             only_values = (
                 sheet.values()
                 .get(spreadsheetId=STATS_SHEETS_ID, range=only_range)
@@ -524,7 +537,7 @@ def main():
     for command in (contributors, attendees):
         command.add_argument(
             "--print-emails", action="store_true",
-            help="when emails are off, print each email that would be sent")
+            help="print each email that would be sent, and send nothing")
     test = commands.add_parser("test", help="generate one certificate and email it to one address")
     test.add_argument("--name", required=True, help="name to print on the certificate")
     test.add_argument("--email", required=True, help="the only address the test email goes to")
@@ -533,15 +546,22 @@ def main():
     test.add_argument("--no-send", action="store_true", help="only generate the PDF")
     args = parser.parse_args()
 
-    if getattr(args, "sample", None) is not None and os.environ.get("SEND_CERTIFICATE_EMAILS") == "yes":
+    print_emails = getattr(args, "print_emails", False)
+    sample = getattr(args, "sample", None)
+    if sample is not None and sample < 1:
+        parser.error("--sample needs a number of 1 or more")
+    if sample is not None and os.environ.get("SEND_CERTIFICATE_EMAILS") == "yes" and not print_emails:
         parser.error("--sample is for a local look and cannot be combined with SEND_CERTIFICATE_EMAILS=yes")
     util = PyLadiesCon()
-    util.print_emails = getattr(args, "print_emails", False)
+    util.print_emails = print_emails
     if args.command == "test":
         util.send_test_certificate(args.name, args.email, args.role, send=not args.no_send)
         return
     sending = os.environ.get("SEND_CERTIFICATE_EMAILS") == "yes"
-    print("Emails WILL be sent." if sending else "Emails are off: generating PDFs only.")
+    if print_emails:
+        print("Emails are printed, not sent.")
+    else:
+        print("Emails WILL be sent." if sending else "Emails are off: generating PDFs only.")
     if args.command == "attendees":
         util.generate_certificates(sample_per_ticket=args.sample)
     else:

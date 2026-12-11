@@ -1,7 +1,10 @@
 """Offline checks; no Google authorization, Pretix requests, or email delivery."""
 import ast
+import base64
+from email.message import EmailMessage
 import hashlib
 import os
+import re
 from pathlib import Path
 import tempfile
 from textwrap import dedent
@@ -11,7 +14,9 @@ from unittest.mock import Mock, patch
 
 # Load the actual functions without importing optional Google client libraries.
 tree = ast.parse(Path(__file__).with_name('util.py').read_text())
-namespace = dict(os=os, Path=Path, hashlib=hashlib, dedent=dedent)
+namespace = dict(os=os, Path=Path, hashlib=hashlib, dedent=dedent, re=re, base64=base64,
+                 EmailMessage=EmailMessage, SENDER_EMAIL='sender@example.invalid',
+                 RECAP_URL='', PLAYLIST_URL='', SURVEY_URL='')
 exec(compile(ast.Module(body=[node for node in tree.body
     if isinstance(node, (ast.ClassDef, ast.FunctionDef))], type_ignores=[]),
     'util.py', 'exec'), namespace)
@@ -35,7 +40,7 @@ class CertificateTests(unittest.TestCase):
         self.util.generate_volunteer_speaker_certificates()
         self.util.generate_certificate.assert_called_once()
         self.assertEqual(self.util.generate_certificate.call_args.args[1:],
-                         ('Example Person', 'Speaker and Volunteer'))
+                         ('Example Person', ['Speaker', 'Volunteer']))
 
     def test_rejects_conflicting_names_before_generation(self):
         self.util.gsheets_service = Mock()
@@ -52,6 +57,8 @@ class CertificateTests(unittest.TestCase):
         self.util.gdrive_service = Mock()
         self.util.copy_presentation = Mock(return_value='copied-slide')
         self.util.gdrive_service.files().export().execute.return_value = b'test PDF'
+        self.util.gslides_service.presentations().batchUpdate().execute.return_value = {
+            'replies': [{'replaceAllText': {'occurrencesChanged': 1}}] * 3}
         with tempfile.TemporaryDirectory() as directory:
             previous = os.getcwd()
             try:
@@ -67,6 +74,81 @@ class CertificateTests(unittest.TestCase):
         self.assertEqual(replacements['{{certificate-text}}'],
                          'In recognition of your contribution to PyLadiesCon 2026 as a panel moderator and workshop facilitator.')
         self.assertEqual(replacements['{{issue-date}}'], 'approved issue date')
+
+    def test_role_phrase(self):
+        role_phrase = namespace['role_phrase']
+        self.assertEqual(role_phrase(['Speaker', 'Volunteer']), 'a speaker and a volunteer')
+        self.assertEqual(role_phrase(['MC']), 'an MC')
+        self.assertEqual(role_phrase(['PyLadies organizer']), 'a PyLadies organizer')
+        self.assertEqual(role_phrase(['Infrastructure Lead', 'Program Co-Lead', 'Keynote Speaker']),
+                         'an infrastructure lead, a program co-lead, and a keynote speaker')
+
+    def test_missing_template_placeholder_stops_before_export(self):
+        self.util.gslides_service = Mock()
+        self.util.gdrive_service = Mock()
+        self.util.copy_presentation = Mock(return_value='copied-slide')
+        self.util.gslides_service.presentations().batchUpdate().execute.return_value = {
+            'replies': [{'replaceAllText': {'occurrencesChanged': 1}}, {'replaceAllText': {}},
+                        {'replaceAllText': {'occurrencesChanged': 1}}]}
+        with tempfile.TemporaryDirectory() as directory:
+            previous = os.getcwd()
+            try:
+                os.chdir(directory)
+                with self.assertRaisesRegex(ValueError, 'certificate-text'):
+                    self.util.generate_certificate('test', 'Example', 'Speaker')
+                self.assertFalse(Path('certificates/test.pdf').exists())
+            finally:
+                os.chdir(previous)
+
+    def test_blank_sheet_rows_are_skipped_and_changed_rows_get_a_new_id(self):
+        self.util.gsheets_service = Mock()
+        self.util.generate_certificate = Mock()
+        self.util.send_certificate_email = Mock()
+        get = self.util.gsheets_service.spreadsheets().values().get().execute
+        get.return_value = {'values': [['Example', 'a@example.invalid', 'Speaker'], [], ['', ' ']]}
+        self.util.generate_volunteer_speaker_certificates()
+        first_id = self.util.generate_certificate.call_args.args[0]
+        get.return_value = {'values': [['Example', 'a@example.invalid', 'Speaker'],
+                                       ['Example', 'a@example.invalid', 'Volunteer']]}
+        self.util.generate_certificate.reset_mock()
+        self.util.generate_volunteer_speaker_certificates()
+        self.assertNotEqual(first_id, self.util.generate_certificate.call_args.args[0])
+
+    def test_sent_log_matches_whole_lines_only(self):
+        self.util.gmail_service = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            previous = os.getcwd()
+            try:
+                os.chdir(directory)
+                Path('certificates').mkdir()
+                Path('certificates/ABCDE-1.pdf').write_bytes(b'pdf')
+                Path('email_sent_certificates.txt').write_text('ABCDE-10\n')
+                with patch.dict(os.environ, {'SEND_CERTIFICATE_EMAILS': 'yes'}):
+                    self.util.send_certificate_email('subject', 'sender', 'plain', '<p>html</p>',
+                                                     'sender@example.invalid', ['a@example.invalid'], 'ABCDE-1')
+                self.util.gmail_service.users().messages().send.assert_called_once()
+                self.assertEqual(Path('email_sent_certificates.txt').read_text(), 'ABCDE-10\nABCDE-1\n')
+            finally:
+                os.chdir(previous)
+
+    def test_attendees_skip_unpaid_cancelled_and_nameless_positions(self):
+        position = lambda n, **extra: dict(item=1, order='ORDER', positionid=n, attendee_name='Example',
+                                           attendee_email=None, **extra)
+        paid = [{'state': 'confirmed'}]
+        self.util.pretix_wrapper = Mock()
+        self.util.pretix_wrapper.get_orders.return_value = [
+            dict(testmode=False, status='c', email='x@example.invalid', payments=paid, positions=[position(1)]),
+            dict(testmode=False, status='p', email='buyer@example.invalid', payments=paid,
+                 positions=[position(1), position(2, canceled=True),
+                            dict(position(3), attendee_name=None)])]
+        self.util.generate_certificate = Mock()
+        self.util.send_certificate_email = Mock()
+        ids = {'ITEM_ID_GENERAL_TICKET': '1', 'ITEM_ID_SPEAKER_TICKET': '2', 'ITEM_ID_SPONSOR_TICKET': '3'}
+        with patch.dict(os.environ, ids, clear=True):
+            self.util.generate_certificates()
+        self.util.generate_certificate.assert_called_once_with('ORDER-1', 'Example')
+        self.assertEqual(self.util.send_certificate_email.call_args.kwargs['recipients'],
+                         ['buyer@example.invalid'])
 
     def test_email_is_disabled_by_default(self):
         self.util.gmail_service = Mock()

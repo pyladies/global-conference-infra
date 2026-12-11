@@ -1,8 +1,11 @@
+import argparse
 import httpx
 import base64
 import os
 import os.path
 import hashlib
+import re
+import sys
 
 from textwrap import dedent
 from google.auth.transport.requests import Request
@@ -33,9 +36,13 @@ PRETIX_EVENT = os.environ.get("PRETIX_EVENT", "")
 CONFERENCE_DATES = os.environ.get("CONFERENCE_DATES", "")
 ISSUE_DATE = os.environ.get("ISSUE_DATE", "12 December 2026")
 # Links for the attendee email; only needed when SEND_CERTIFICATE_EMAILS=yes.
-RECAP_URL = os.environ.get("RECAP_URL", "https://conference.pyladies.com/2026-pyladiescon-recap/")
-PLAYLIST_URL = os.environ.get("PLAYLIST_URL", "https://youtube.com/playlist?list=PLCxlbF_Ba-ns")
+# No defaults for the recap and playlist: they must be set once the pages are live.
+RECAP_URL = os.environ.get("RECAP_URL", "")
+PLAYLIST_URL = os.environ.get("PLAYLIST_URL", "")
 SURVEY_URL = os.environ.get("SURVEY_URL", "https://2026.conference.pyladies.com/survey/")
+# Sign in as an account that has this address under Gmail "Send mail as",
+# otherwise Gmail replaces it with the signed-in address.
+SENDER_EMAIL = os.environ.get("SENDER_EMAIL", "pyladiescon@pyladies.com")
 
 
 def required(name):
@@ -51,6 +58,33 @@ def ticket_id(name):
         raise ValueError(f"Set {name} to the approved 2026 Pretix item ID")
     return int(value)
 
+def role_phrase(roles):
+    """Turn ["Speaker", "MC"] into "a speaker and an MC" for use mid-sentence.
+
+    Plain capitalised words are lowercased; acronyms and mixed-case names such as
+    "MC" or "PyLadies" are kept as written. Each role gets its own article.
+    """
+    if isinstance(roles, str):
+        roles = [roles]
+    phrases = []
+    for role in roles:
+        text = re.sub(
+            r"[A-Za-z]+",
+            lambda m: m.group().lower() if m.group()[1:].islower() and m.group()[0].isupper() else m.group(),
+            role.strip(),
+        )
+        if not text.lower().startswith(("a ", "an ")):
+            first_word = re.match(r"[A-Za-z]*", text).group()
+            if len(first_word) > 1 and first_word.isupper():
+                # Acronyms are read letter by letter: "an MC", "a PSF".
+                article = "an" if first_word[0] in "AEFHILMNORSX" else "a"
+            else:
+                article = "an" if text[:1].lower() in "aeiou" else "a"
+            text = f"{article} {text}"
+        phrases.append(text)
+    if len(phrases) <= 2:
+        return " and ".join(phrases)
+    return ", ".join(phrases[:-1]) + ", and " + phrases[-1]
 
 
 class PretixWrapper:
@@ -74,6 +108,12 @@ class PretixWrapper:
                 yield r
 
 class PyLadiesCon:
+    # Local folder for exported PDFs. The test command points this somewhere else.
+    output_dir = "certificates"
+    # The test command sets this so it can send without SEND_CERTIFICATE_EMAILS=yes
+    # and without reading or writing the sent log.
+    test_mode = False
+
     def __init__(self):
         required("GSLIDES_TEMPLATE_ID")
         required("CONFERENCE_DATES")
@@ -114,13 +154,14 @@ class PyLadiesCon:
 
     def send_certificate_email(self, subject, sender_name, body_plain, body_html, sender_email, recipients, order_id, log_file=None):
         # Explicit opt-in preserves the original delivery workflow without sending by default.
-        if os.environ.get("SEND_CERTIFICATE_EMAILS") != "yes":
+        if not self.test_mode and os.environ.get("SEND_CERTIFICATE_EMAILS") != "yes":
             return
         LOG_FILE = log_file or "email_sent_certificates.txt"
 
-        if Path(LOG_FILE).exists():
+        if not self.test_mode and Path(LOG_FILE).exists():
             with open(LOG_FILE, "r") as rf:
-                if order_id in rf.read():
+                # Whole-line match: "ABCDE-1" must not be found inside "ABCDE-10".
+                if order_id in rf.read().splitlines():
                     print("WARN: An email was sent to that address already. Skipping")
                     return
 
@@ -128,7 +169,7 @@ class PyLadiesCon:
         message.set_content(body_plain)
         message.add_alternative(body_html, subtype="html")
 
-        with open(f"./certificates/{order_id}.pdf","rb") as f:
+        with open(f"./{self.output_dir}/{order_id}.pdf","rb") as f:
             content = f.read()
             message.add_attachment(content, maintype="application", subtype="pdf", filename=f"{order_id}.pdf")
 
@@ -148,6 +189,9 @@ class PyLadiesCon:
             .execute()
         )
 
+        if self.test_mode:
+            return
+
         # Register who gets the email in case of emergency
         with open(LOG_FILE, "a") as f:
             f.write(order_id)
@@ -161,7 +205,8 @@ class PyLadiesCon:
         response = self.pretix_wrapper.get_orders()
         for order in response:
 
-            if not order["testmode"]:
+            # "p" is a paid order. Cancelled, expired and pending orders get no certificate.
+            if not order["testmode"] and order.get("status") == "p":
                 items = order["positions"]
 
                 payment_confirmed = False
@@ -174,10 +219,17 @@ class PyLadiesCon:
                     for item in items:
                         if item["item"] in [ticket_id("ITEM_ID_GENERAL_TICKET"), ticket_id("ITEM_ID_SPEAKER_TICKET"), ticket_id("ITEM_ID_SPONSOR_TICKET")]:
                             order_position = f"{item['order']}-{item['positionid']}"
-                            self.generate_certificate(order_position, item["attendee_name"])
+                            if item.get("canceled"):
+                                continue
+                            attendee_name = (item.get("attendee_name") or "").strip()
+                            attendee_email = item.get("attendee_email") or order.get("email")
+                            if not attendee_name or not attendee_email:
+                                print(f"WARN: {order_position} has no attendee name or email. Skipping")
+                                continue
+                            self.generate_certificate(order_position, attendee_name)
 
                             body_plain = dedent(f"""
-                            Dear {item['attendee_name']},
+                            Dear {attendee_name},
 
 
         Thank you for participating at PyLadiesCon. Attached is your Certificate of Participation for
@@ -221,7 +273,7 @@ class PyLadiesCon:
                             email_template = dedent(
             f"""\
             <p>
-        Dear {item['attendee_name']},</p>
+        Dear {attendee_name},</p>
 
 
         <p>
@@ -237,7 +289,7 @@ class PyLadiesCon:
         <a href="{SURVEY_URL}"><b>this form</b></a>.
         </p>
         <p>
-        <b>Stay in touch<b>
+        <b>Stay in touch</b>
 </p><p>
     Get news about PyLadiesCon by following us across social media platforms like <a href="https://fosstodon.org/@pyladiescon">Mastodon</a>,
     <a href="https://bsky.app/profile/pyladiescon.bsky.social">Bluesky</a>,
@@ -256,53 +308,46 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
                             self.send_certificate_email(f"Certificate of Attendance and Post-Conference Survey",
                                                         "PyLadiesCon Organizers",
                                                         body_plain=body_plain,
-                                                        body_html=email_template, sender_email="pyladiescon@pyladies.com",
-                                                        recipients=[item["attendee_email"]],
+                                                        body_html=email_template, sender_email=SENDER_EMAIL,
+                                                        recipients=[attendee_email],
                                                         order_id=order_position)
 
     def generate_certificate(self, order_id, attendee_name, attendee_role=None):
-        Path("certificates").mkdir(exist_ok=True)
-        presentation = (
-            self.gslides_service.presentations().get(presentationId=GSLIDES_TEMPLATE_ID).execute()
-        )
+        """Export one certificate PDF. attendee_role is a role or a list of roles."""
+        Path(self.output_dir).mkdir(exist_ok=True)
         filename = f"{order_id}.pdf"
-        if not os.path.exists(f"./certificates/{filename}"):
-            slides = presentation.get("slides")
+        if self.test_mode or not os.path.exists(f"./{self.output_dir}/{filename}"):
             presentation_id = self.copy_presentation(GSLIDES_TEMPLATE_ID, order_id)
 
-            requests = [
-                {
-                    "replaceAllText": {
-                        "containsText": {
-                            "text": "{{attendee-name}}",
-                            "matchCase": True,
-                        },
-                        "replaceText": attendee_name,
-                    }
-                },
-            ]
             if attendee_role:
-                role_text = attendee_role[0].lower() + attendee_role[1:]
-                if not role_text.startswith(("a ", "an ")):
-                    article = "an" if role_text[0] in "aeiou" else "a"
-                    role_text = f"{article} {role_text}"
                 certificate_text = (
                     "In recognition of your contribution to PyLadiesCon 2026 "
-                    f"as {role_text}."
+                    f"as {role_phrase(attendee_role)}."
                 )
             else:
                 certificate_text = f"For participating in PyLadiesCon 2026, held {CONFERENCE_DATES}."
-            for placeholder, value in (("certificate-text", certificate_text),
-                                       ("issue-date", ISSUE_DATE)):
-                requests.append({"replaceAllText": {
-                    "containsText": {"text": "{{" + placeholder + "}}", "matchCase": True},
-                    "replaceText": value,
-                }})
+            replacements = (("attendee-name", attendee_name),
+                            ("certificate-text", certificate_text),
+                            ("issue-date", ISSUE_DATE))
+            requests = [{"replaceAllText": {
+                "containsText": {"text": "{{" + placeholder + "}}", "matchCase": True},
+                "replaceText": value,
+            }} for placeholder, value in replacements]
             body = {"requests": requests}
             response = self.gslides_service.presentations().batchUpdate(presentationId=presentation_id,
                                                                         body=body).execute()
+            # A placeholder that is not in the template would be exported as literal text.
+            missing = [
+                "{{" + placeholder + "}}"
+                for (placeholder, _), reply in zip(replacements, response.get("replies", []))
+                if not reply.get("replaceAllText", {}).get("occurrencesChanged")
+            ]
+            if missing or len(response.get("replies", [])) != len(replacements):
+                raise ValueError(
+                    f"Template {GSLIDES_TEMPLATE_ID} is missing placeholders: {', '.join(missing) or 'unknown'}"
+                )
             stream = self.gdrive_service.files().export(fileId=presentation_id, mimeType="application/pdf").execute()
-            with open(f"./certificates/{filename}", "wb") as f:
+            with open(f"./{self.output_dir}/{filename}", "wb") as f:
                 f.write(stream)
 
     def generate_volunteer_speaker_certificates(self):
@@ -316,31 +361,34 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
         values = result.get("values", [])
         # Merge repeated contributor rows by email, retaining all listed roles.
         contributors = {}
-        for row in values:
+        for row_number, row in enumerate(values, start=2):
+            if not any(value.strip() for value in row):
+                continue  # blank spacer row
             if len(row) < 3 or not all(value.strip() for value in row[:3]):
-                raise ValueError("Each contributor row needs a name, email and role")
+                raise ValueError(f"Sheet row {row_number} needs a name, email and role")
             name, email, role = (value.strip() for value in row[:3])
             key = email.casefold()
             if key not in contributors:
                 contributors[key] = {"name": name, "email": email, "roles": []}
             contributor = contributors[key]
             if contributor["name"] != name:
-                raise ValueError("Conflicting names for the same contributor email")
+                raise ValueError(f"Sheet row {row_number} has a different name for an email seen earlier")
             if role not in contributor["roles"]:
                 contributor["roles"].append(role)
         for key, contributor in contributors.items():
             name, email = contributor["name"], contributor["email"]
             roles = contributor["roles"]
-            role = (roles[0] if len(roles) == 1 else
-                    " and ".join(roles) if len(roles) == 2 else
-                    ", ".join(roles[:-1]) + ", and " + roles[-1])
-            id = "contributor-" + hashlib.sha256(key.encode()).hexdigest()[:20]
-            self.generate_certificate(id, name, role)
+            role = role_phrase(roles)
+            # The id covers name and roles, so a corrected sheet row gets a new PDF
+            # instead of silently reusing the one generated before the correction.
+            content = "|".join([key, name, *roles])
+            id = "contributor-" + hashlib.sha256(content.encode()).hexdigest()[:20]
+            self.generate_certificate(id, name, roles)
             body_plain = dedent(f"""
                                         Dear {name},
 
 
-                    Thank you for being a {role} at PyLadiesCon. Attached is your Certificate of Participation for
+                    Thank you for being {role} at PyLadiesCon. Attached is your Certificate of Participation for
                     PyLadiesCon 2026 held from {CONFERENCE_DATES}.
 
 
@@ -354,7 +402,7 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
 
 
                     <p>
-                    Thank you for being a {role} at PyLadiesCon. Attached is your Certificate of Participation for
+                    Thank you for being {role} at PyLadiesCon. Attached is your Certificate of Participation for
                     PyLadiesCon 2026 held from {CONFERENCE_DATES}.
                     </p>
 
@@ -364,15 +412,63 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
                     </p>
                     """
             )
-            self.send_certificate_email(f"Thank you for being a {role} at PyLadiesCon",
+            self.send_certificate_email(f"Thank you for being {role} at PyLadiesCon",
                                         "PyLadiesCon Organizers",
                                         body_plain=body_plain,
-                                        body_html=email_template, sender_email="pyladiescon@pyladies.com",
+                                        body_html=email_template, sender_email=SENDER_EMAIL,
                                         recipients=[email],
                                         order_id=id)
 
 
+    def send_test_certificate(self, name, email, roles=None, send=True):
+        """Generate one certificate from the real template and email it to one address.
+
+        Reads nothing from the contributor sheet or Pretix, always regenerates the PDF,
+        writes it to certificates_test/, and leaves the sent log alone.
+        """
+        self.test_mode = True
+        self.output_dir = "certificates_test"
+        id = "test-" + hashlib.sha256("|".join([email, name, *(roles or [])]).encode()).hexdigest()[:12]
+        self.generate_certificate(id, name, roles)
+        print(f"Generated {self.output_dir}/{id}.pdf")
+        if not send:
+            return
+        what = f"being {role_phrase(roles)} at" if roles else "participating at"
+        body = (f"Thank you for {what} PyLadiesCon. Attached is your Certificate of Participation for "
+                f"PyLadiesCon 2026 held from {CONFERENCE_DATES}.")
+        note = "This is a test send. Nothing was sent to anyone else."
+        self.send_certificate_email(
+            "[TEST] PyLadiesCon 2026 certificate",
+            "PyLadiesCon Organizers",
+            body_plain=f"Dear {name},\n\n{body}\n\nPyLadiesCon Organizers\n\n[{note}]\n",
+            body_html=f"<p>Dear {name},</p><p>{body}</p><p>PyLadiesCon Organizers</p><p><i>[{note}]</i></p>",
+            sender_email=SENDER_EMAIL,
+            recipients=[email],
+            order_id=id)
+        print(f"Sent the test certificate to {email}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="PyLadiesCon 2026 certificates")
+    commands = parser.add_subparsers(dest="command")
+    commands.add_parser("contributors", help="certificates from the contributor sheet (the default)")
+    commands.add_parser("attendees", help="certificates from Pretix orders")
+    test = commands.add_parser("test", help="generate one certificate and email it to one address")
+    test.add_argument("--name", required=True, help="name to print on the certificate")
+    test.add_argument("--email", required=True, help="the only address the test email goes to")
+    test.add_argument("--role", action="append",
+                      help="contributor role, repeat for several; leave out for an attendee certificate")
+    test.add_argument("--no-send", action="store_true", help="only generate the PDF")
+    args = parser.parse_args()
+
+    util = PyLadiesCon()
+    if args.command == "test":
+        util.send_test_certificate(args.name, args.email, args.role, send=not args.no_send)
+    elif args.command == "attendees":
+        util.generate_certificates()
+    else:
+        util.generate_volunteer_speaker_certificates()
+
 
 if __name__ == "__main__":
-    util = PyLadiesCon()
-    util.generate_volunteer_speaker_certificates()
+    main()

@@ -32,9 +32,33 @@ No 2024 event or ticket IDs are reused. The original confirmed-payment and
 non-test-order filtering is retained.
 
 The attendee email (only used when sending is enabled) includes Recap and
-Post-Conference Survey sections. Their links default to the 2026 recap, survey
-and YouTube playlist and can be overridden with `RECAP_URL`, `SURVEY_URL` and
-`PLAYLIST_URL`. Open all three links before any delivery.
+Post-Conference Survey sections. `RECAP_URL` and `PLAYLIST_URL` have no default
+and must be set before sending; `SURVEY_URL` defaults to the 2026 survey page.
+Open all three links before any delivery.
+
+Emails are sent from `SENDER_EMAIL` (default `pyladiescon@pyladies.com`). That
+address is a group, so sign in as an account that has it under Gmail
+"Send mail as", or set `SENDER_EMAIL` to the signed-in address.
+
+## Commands
+
+    python util.py                # contributor certificates from the sheet
+    python util.py attendees      # attendee certificates from Pretix
+    python util.py test ...       # one certificate, emailed to one address
+
+## Local test
+
+`test` generates one certificate from the real template and emails it only to
+the address you give. It does not read the sheet or Pretix, does not need
+`SEND_CERTIFICATE_EMAILS`, writes the PDF to `certificates_test/`, and does not
+touch the sent log. Set `GDRIVE_CERTIFICATES_FOLDER` to a Drive folder of your
+own to keep the Slides copy out of the conference folder.
+
+    CONFERENCE_DATES="5-7 December 2026" python util.py test \
+        --name "Your Name" --role Speaker --email you@example.com
+
+Repeat `--role` for several roles, leave it out for an attendee certificate, and
+add `--no-send` to only generate the PDF.
 
 ## Changes made
 - certificate adapted to theme

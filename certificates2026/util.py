@@ -194,7 +194,7 @@ class PyLadiesCon:
     # The test command sets this so it can send without SEND_CERTIFICATE_EMAILS=yes
     # and without reading or writing the sent log.
     test_mode = False
-    # Set by --print-emails: when emails are off, print what would have been sent.
+    # Set by --print-emails: print each email that would be sent, and send nothing.
     print_emails = False
 
     def __init__(self):
@@ -552,6 +552,9 @@ def main():
         parser.error("--sample needs a number of 1 or more")
     if sample is not None and os.environ.get("SEND_CERTIFICATE_EMAILS") == "yes" and not print_emails:
         parser.error("--sample is for a local look and cannot be combined with SEND_CERTIFICATE_EMAILS=yes")
+    only = getattr(args, "only", None)
+    if only is not None and not only.strip():
+        parser.error("--only needs a sheet range, for example 'Organizers!B2:B'")
     util = PyLadiesCon()
     util.print_emails = print_emails
     if args.command == "test":

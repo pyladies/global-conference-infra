@@ -1,4 +1,5 @@
 """Offline checks; no Google authorization, Pretix requests, or email delivery."""
+import argparse
 import ast
 import contextlib
 import io
@@ -16,7 +17,7 @@ from unittest.mock import Mock, patch
 
 # Load the actual functions without importing optional Google client libraries.
 tree = ast.parse(Path(__file__).with_name('util.py').read_text())
-namespace = dict(os=os, Path=Path, hashlib=hashlib, dedent=dedent, re=re, base64=base64,
+namespace = dict(os=os, Path=Path, argparse=argparse, hashlib=hashlib, dedent=dedent, re=re, base64=base64,
                  EmailMessage=EmailMessage, SENDER_EMAIL='sender@example.invalid',
                  CONTRIBUTOR_SHEET_RANGE='Certificate generation!A2:D',
                  GOOGLE_API_RETRIES=0,
@@ -346,6 +347,69 @@ class CertificateTests(unittest.TestCase):
                 self.util.generate_certificates(sample_per_ticket=0)
         self.util.pretix_wrapper.get_orders.assert_not_called()
         self.util.generate_certificate.assert_not_called()
+
+    def test_sample_with_print_emails_runs_with_the_send_switch_on(self):
+        self.util.pretix_wrapper = Mock()
+        self.util.pretix_wrapper.get_orders.return_value = [
+            {'testmode': False, 'status': 'p', 'email': 'a@example.invalid',
+             'payments': [{'state': 'confirmed'}],
+             'positions': [{'item': 1, 'order': 'G1', 'positionid': 1, 'attendee_name': 'Example',
+                            'attendee_email': 'a@example.invalid', 'canceled': False}]}]
+        self.util.generate_certificate = Mock()
+        self.util.gmail_service = Mock()
+        self.util.print_emails = True
+        env = {'SEND_CERTIFICATE_EMAILS': 'yes', 'ITEM_ID_GENERAL_TICKET': '1',
+               'ITEM_ID_SPEAKER_TICKET': '2', 'ITEM_ID_SPONSOR_TICKET': '3'}
+        namespace.update(RECAP_URL='https://example.invalid/recap',
+                         PLAYLIST_URL='https://example.invalid/playlist',
+                         SURVEY_URL='https://example.invalid/survey')
+        output = io.StringIO()
+        try:
+            with patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(output):
+                self.util.generate_certificates(sample_per_ticket=1)
+        finally:
+            namespace.update(RECAP_URL='', PLAYLIST_URL='', SURVEY_URL='')
+        self.util.generate_certificate.assert_called_once()
+        self.util.gmail_service.users.assert_not_called()
+        self.assertIn('NOT SENT', output.getvalue())
+
+    def run_main(self, argv, env):
+        """Run the command line with a stand-in class; return (exit code, output, the stand-in)."""
+        stand_in = Mock()
+        output = io.StringIO()
+        code = None
+        with patch.dict(namespace, {'PyLadiesCon': Mock(return_value=stand_in)}), \
+                patch('sys.argv', ['util.py'] + argv), patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            try:
+                namespace['main']()
+            except SystemExit as stop:
+                code = stop.code
+        return code, output.getvalue(), stand_in
+
+    def test_command_line_refuses_unsafe_previews_before_doing_anything(self):
+        on = {'SEND_CERTIFICATE_EMAILS': 'yes'}
+        for argv, env in ((['attendees', '--sample', '2'], on),
+                          (['attendees', '--sample', '0'], {}),
+                          (['contributors', '--only', ' '], on)):
+            code, _, stand_in = self.run_main(argv, env)
+            self.assertEqual(code, 2, argv)
+            stand_in.generate_certificates.assert_not_called()
+            stand_in.generate_volunteer_speaker_certificates.assert_not_called()
+
+    def test_command_line_says_which_mode_it_is_in(self):
+        on = {'SEND_CERTIFICATE_EMAILS': 'yes'}
+        code, output, stand_in = self.run_main(['attendees', '--sample', '2', '--print-emails'], on)
+        self.assertIsNone(code)
+        self.assertIn('Emails are printed, not sent.', output)
+        self.assertNotIn('WILL be sent', output)
+        self.assertIs(stand_in.print_emails, True)
+        stand_in.generate_certificates.assert_called_once_with(sample_per_ticket=2)
+        code, output, stand_in = self.run_main(['contributors', '--range', 'Sheet1!A2:C'], on)
+        self.assertIn('Emails WILL be sent.', output)
+        stand_in.generate_volunteer_speaker_certificates.assert_called_once_with('Sheet1!A2:C', None)
+        code, output, stand_in = self.run_main(['attendees'], {})
+        self.assertIn('Emails are off', output)
 
     def test_blank_only_range_and_semicolon_only_role_are_rejected(self):
         self.util.gsheets_service = Mock()

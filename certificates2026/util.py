@@ -39,14 +39,12 @@ ISSUE_DATE = os.environ.get("ISSUE_DATE", "12 December 2026")
 RECAP_URL = os.environ.get("RECAP_URL", "")
 PLAYLIST_URL = os.environ.get("PLAYLIST_URL", "")
 SURVEY_URL = os.environ.get("SURVEY_URL", "https://2026.conference.pyladies.com/survey/")
-# Sign in as an account that has this address under Gmail "Send mail as",
-# otherwise Gmail replaces it with the signed-in address.
 CONTRIBUTOR_SHEET_RANGE = "Certificate generation!A2:D"
-# File name recipients see on the attached PDF.
-ATTACHMENT_FILENAME = "PyLadiesCon 2026 Certificate.pdf"
 # Retries for rate limits and server errors on Drive, Slides and Sheets calls.
 # The Gmail send is not retried, so a lost response cannot send an email twice.
 GOOGLE_API_RETRIES = 3
+# Sign in as an account that has this address under Gmail "Send mail as",
+# otherwise Gmail replaces it with the signed-in address.
 SENDER_EMAIL = os.environ.get("SENDER_EMAIL", "pyladiescon@pyladies.com")
 
 
@@ -62,6 +60,11 @@ def ticket_id(name):
     if not value:
         raise ValueError(f"Set {name} to the approved 2026 Pretix item ID")
     return int(value)
+
+def attachment_filename(name, role):
+    """File name recipients see on the attached PDF, as in 2025: "Name Role.pdf"."""
+    return re.sub(r'[\\/:*?"<>|\r\n\t]+', "-", f"{name} {role}").strip() + ".pdf"
+
 
 def role_phrase(roles):
     """Turn ["Speaker", "MC"] into "a Speaker and an MC" for use mid-sentence.
@@ -153,7 +156,7 @@ class PyLadiesCon:
         presentation_copy_id = drive_response.get("id")
         return presentation_copy_id
 
-    def send_certificate_email(self, subject, sender_name, body_plain, body_html, sender_email, recipients, order_id, log_file=None, log_id=None):
+    def send_certificate_email(self, subject, sender_name, body_plain, body_html, sender_email, recipients, order_id, log_file=None, log_id=None, attachment_name=None):
         # Explicit opt-in preserves the original delivery workflow without sending by default.
         if not self.test_mode and os.environ.get("SEND_CERTIFICATE_EMAILS") != "yes":
             return
@@ -165,7 +168,7 @@ class PyLadiesCon:
             with open(LOG_FILE, "r") as rf:
                 # Whole-line match: "ABCDE-1" must not be found inside "ABCDE-10".
                 if log_id in rf.read().splitlines():
-                    print("WARN: An email was sent to that address already. Skipping")
+                    print(f"WARN: {', '.join(recipients)} was already sent this certificate ({log_id}). Skipping")
                     return
 
         message = EmailMessage()
@@ -174,7 +177,7 @@ class PyLadiesCon:
 
         with open(f"./{self.output_dir}/{order_id}.pdf","rb") as f:
             content = f.read()
-            message.add_attachment(content, maintype="application", subtype="pdf", filename=ATTACHMENT_FILENAME)
+            message.add_attachment(content, maintype="application", subtype="pdf", filename=attachment_name or f"{order_id}.pdf")
 
 
         message["Subject"] = subject
@@ -313,7 +316,8 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
                                                         body_plain=body_plain,
                                                         body_html=email_template, sender_email=SENDER_EMAIL,
                                                         recipients=[attendee_email],
-                                                        order_id=order_position)
+                                                        order_id=order_position,
+                                                        attachment_name=attachment_filename(attendee_name, "Attendee"))
 
     def generate_certificate(self, order_id, attendee_name, attendee_role=None):
         """Export one certificate PDF. attendee_role is a role or a list of roles."""
@@ -346,11 +350,13 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
                 if not reply.get("replaceAllText", {}).get("occurrencesChanged")
             ]
             if missing or len(response.get("replies", [])) != len(replacements):
-                # Do not leave the half-filled copy behind in Drive.
-                self.gdrive_service.files().delete(fileId=presentation_id).execute(num_retries=GOOGLE_API_RETRIES)
-                raise ValueError(
-                    f"Template {GSLIDES_TEMPLATE_ID} is missing placeholders: {', '.join(missing) or 'unknown'}"
-                )
+                message = f"Template {GSLIDES_TEMPLATE_ID} is missing placeholders: {', '.join(missing) or 'unknown'}"
+                try:
+                    # Do not leave the half-filled copy behind in Drive.
+                    self.gdrive_service.files().delete(fileId=presentation_id).execute(num_retries=GOOGLE_API_RETRIES)
+                except Exception as exc:
+                    message += f" (the Slides copy {presentation_id} could not be deleted: {exc})"
+                raise ValueError(message)
             stream = self.gdrive_service.files().export(fileId=presentation_id, mimeType="application/pdf").execute(num_retries=GOOGLE_API_RETRIES)
             with open(f"./{self.output_dir}/{filename}", "wb") as f:
                 f.write(stream)
@@ -368,7 +374,9 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
         values = result.get("values", [])
         # Merge repeated contributor rows by email, retaining all listed roles.
         contributors = {}
-        for row_number, row in enumerate(values, start=2):
+        # Report problems by real sheet row, whatever row the range starts at.
+        first_row = re.search(r"![A-Za-z]+(\d+)", sheet_range)
+        for row_number, row in enumerate(values, start=int(first_row.group(1)) if first_row else 1):
             if not any(value.strip() for value in row):
                 continue  # blank spacer row
             if len(row) < 3 or not all(value.strip() for value in row[:3]):
@@ -391,11 +399,14 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
             print(f"{name} <{email}>: {role}")
             # The PDF name covers name and roles, so a corrected sheet row gets a new PDF
             # instead of silently reusing the one generated before the correction.
-            # The sent log is keyed on the email alone: one email per person, even if
-            # the sheet is edited or re-sorted after a send.
+            # The sent log is keyed on email, name and the set of roles: re-sorting the
+            # sheet or changing a role's capitals does not email anyone twice, while a
+            # corrected name, an added role, or a different role on another tab does
+            # send that new certificate.
             content = "|".join([key, name, *roles])
             id = "contributor-" + hashlib.sha256(content.encode()).hexdigest()[:20]
-            sent_id = "contributor-" + hashlib.sha256(key.encode()).hexdigest()[:20]
+            sent_content = "|".join([key, name, *sorted({role.casefold() for role in roles})])
+            sent_id = "contributor-sent-" + hashlib.sha256(sent_content.encode()).hexdigest()[:20]
             self.generate_certificate(id, name, roles)
             body_plain = dedent(f"""
                                         Dear {name},
@@ -430,7 +441,8 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
                                         body_plain=body_plain,
                                         body_html=email_template, sender_email=SENDER_EMAIL,
                                         recipients=[email],
-                                        order_id=id, log_id=sent_id)
+                                        order_id=id, log_id=sent_id,
+                                        attachment_name=attachment_filename(name, ", ".join(roles)))
 
 
     def send_test_certificate(self, name, email, roles=None, send=True):
@@ -458,7 +470,8 @@ Use our hashtags <b>#PyLadiesCon</b> and <b>#PyLadies</b>.
             body_html=f"<p>Dear {name},</p><p>{body}</p><p>PyLadiesCon Organizers</p><p><i>[{note}]</i></p>",
             sender_email=SENDER_EMAIL,
             recipients=[email],
-            order_id=id)
+            order_id=id,
+            attachment_name=attachment_filename(name, ", ".join(roles) or "Attendee"))
         print(f"Sent the test certificate to {email}")
 
 
@@ -482,11 +495,12 @@ def main():
     util = PyLadiesCon()
     if args.command == "test":
         util.send_test_certificate(args.name, args.email, args.role, send=not args.no_send)
-    elif args.command == "attendees":
+        return
+    sending = os.environ.get("SEND_CERTIFICATE_EMAILS") == "yes"
+    print("Emails WILL be sent." if sending else "Emails are off: generating PDFs only.")
+    if args.command == "attendees":
         util.generate_certificates()
     else:
-        sending = os.environ.get("SEND_CERTIFICATE_EMAILS") == "yes"
-        print("Emails WILL be sent." if sending else "Emails are off: generating PDFs only.")
         util.generate_volunteer_speaker_certificates(getattr(args, "range", None))
 
 

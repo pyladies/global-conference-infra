@@ -17,7 +17,7 @@ tree = ast.parse(Path(__file__).with_name('util.py').read_text())
 namespace = dict(os=os, Path=Path, hashlib=hashlib, dedent=dedent, re=re, base64=base64,
                  EmailMessage=EmailMessage, SENDER_EMAIL='sender@example.invalid',
                  CONTRIBUTOR_SHEET_RANGE='Certificate generation!A2:D',
-                 ATTACHMENT_FILENAME='PyLadiesCon 2026 Certificate.pdf', GOOGLE_API_RETRIES=0,
+                 GOOGLE_API_RETRIES=0,
                  RECAP_URL='', PLAYLIST_URL='', SURVEY_URL='')
 exec(compile(ast.Module(body=[node for node in tree.body
     if isinstance(node, (ast.ClassDef, ast.FunctionDef))], type_ignores=[]),
@@ -77,6 +77,12 @@ class CertificateTests(unittest.TestCase):
                          'In recognition of your contribution to PyLadiesCon 2026 as a panel moderator and workshop facilitator.')
         self.assertEqual(replacements['{{issue-date}}'], 'approved issue date')
 
+    def test_attachment_filename(self):
+        attachment_filename = namespace['attachment_filename']
+        self.assertEqual(attachment_filename('Example Person', 'Speaker, Volunteer'),
+                         'Example Person Speaker, Volunteer.pdf')
+        self.assertEqual(attachment_filename('A/B: C', 'Attendee'), 'A-B- C Attendee.pdf')
+
     def test_role_phrase(self):
         role_phrase = namespace['role_phrase']
         self.assertEqual(role_phrase(['Speaker', 'Volunteer']), 'a Speaker and a Volunteer')
@@ -99,6 +105,7 @@ class CertificateTests(unittest.TestCase):
                 os.chdir(directory)
                 with self.assertRaisesRegex(ValueError, 'certificate-text'):
                     self.util.generate_certificate('test', 'Example', 'Speaker')
+                self.util.gdrive_service.files().delete.assert_called_once_with(fileId='copied-slide')
                 self.assertFalse(Path('certificates/test.pdf').exists())
             finally:
                 os.chdir(previous)
@@ -116,9 +123,53 @@ class CertificateTests(unittest.TestCase):
         self.util.generate_certificate.reset_mock()
         self.util.generate_volunteer_speaker_certificates()
         self.assertNotEqual(first_id, self.util.generate_certificate.call_args.args[0])
-        # The sent-log key stays the same, so the person is not emailed twice.
-        log_ids = {call.kwargs['log_id'] for call in self.util.send_certificate_email.call_args_list}
-        self.assertEqual(len(log_ids), 1)
+        # An added role is a different certificate, so it has a different sent-log key.
+        log_ids = [call.kwargs['log_id'] for call in self.util.send_certificate_email.call_args_list]
+        self.assertNotEqual(log_ids[0], log_ids[1])
+
+    def test_resorted_or_recapitalised_rows_keep_the_same_sent_log_key(self):
+        self.util.gsheets_service = Mock()
+        self.util.generate_certificate = Mock()
+        self.util.send_certificate_email = Mock()
+        get = self.util.gsheets_service.spreadsheets().values().get().execute
+        for rows in ([['Example', 'a@example.invalid', 'Speaker'], ['Example', 'A@example.invalid', 'Volunteer']],
+                     [['Example', 'a@example.invalid', 'volunteer'], ['Example', 'a@example.invalid', 'SPEAKER']]):
+            get.return_value = {'values': rows}
+            self.util.generate_volunteer_speaker_certificates()
+        log_ids = [call.kwargs['log_id'] for call in self.util.send_certificate_email.call_args_list]
+        self.assertEqual(log_ids[0], log_ids[1])
+
+    def test_sent_log_uses_log_id_and_skips_the_second_send(self):
+        self.util.gmail_service = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            previous = os.getcwd()
+            try:
+                os.chdir(directory)
+                Path('certificates').mkdir()
+                Path('certificates/file-id.pdf').write_bytes(b'pdf')
+                with patch.dict(os.environ, {'SEND_CERTIFICATE_EMAILS': 'yes'}):
+                    for _ in range(2):
+                        self.util.send_certificate_email('subject', 'sender', 'plain', '<p>html</p>',
+                                                         'sender@example.invalid', ['a@example.invalid'],
+                                                         'file-id', log_id='log-id')
+                self.assertEqual(Path('email_sent_certificates.txt').read_text(), 'log-id\n')
+            finally:
+                os.chdir(previous)
+        send = self.util.gmail_service.users().messages().send
+        send.assert_called_once()
+        # The Gmail send must never be retried.
+        send.return_value.execute.assert_called_once_with()
+
+    def test_range_is_passed_through_and_errors_name_the_real_sheet_row(self):
+        self.util.gsheets_service = Mock()
+        self.util.generate_certificate = Mock()
+        values = self.util.gsheets_service.spreadsheets().values()
+        values.get().execute.return_value = {
+            'values': [['Example', 'a@example.invalid', 'Speaker'], ['b@example.invalid', 'Swapped', 'Speaker']]}
+        with self.assertRaisesRegex(ValueError, 'Sheet row 11: expected name, email, role'):
+            self.util.generate_volunteer_speaker_certificates('Organizers!A10:C40')
+        self.assertEqual(values.get.call_args.kwargs['range'], 'Organizers!A10:C40')
+        self.util.generate_certificate.assert_not_called()
 
     def test_test_command_sends_to_one_address_and_leaves_the_log_alone(self):
         self.util.gmail_service = Mock()
@@ -145,7 +196,7 @@ class CertificateTests(unittest.TestCase):
         raw = base64.urlsafe_b64decode(send.call_args.kwargs['body']['raw']).decode()
         self.assertIn('To: me@example.invalid', raw)
         self.assertIn('Subject: [TEST]', raw)
-        self.assertIn('filename="PyLadiesCon 2026 Certificate.pdf"', raw)
+        self.assertIn('filename="Example Speaker.pdf"', raw)
 
     def test_sent_log_matches_whole_lines_only(self):
         self.util.gmail_service = Mock()
@@ -180,6 +231,8 @@ class CertificateTests(unittest.TestCase):
         with patch.dict(os.environ, ids, clear=True):
             self.util.generate_certificates()
         self.util.generate_certificate.assert_called_once_with('ORDER-1', 'Example')
+        self.assertEqual(self.util.send_certificate_email.call_args.kwargs['attachment_name'],
+                         'Example Attendee.pdf')
         self.assertEqual(self.util.send_certificate_email.call_args.kwargs['recipients'],
                          ['buyer@example.invalid'])
 

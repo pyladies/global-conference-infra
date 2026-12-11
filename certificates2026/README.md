@@ -47,6 +47,14 @@ address is a group, so sign in as an account that has it under Gmail
     python util.py attendees      # attendee certificates from Pretix
     python util.py test ...       # one certificate, emailed to one address
 
+`contributors` and `attendees` only generate PDFs unless `SEND_CERTIFICATE_EMAILS=yes`
+is set; they print which mode they are in at the start.
+
+Each certificate is emailed once and recorded in `email_sent_certificates.txt`.
+A contributor is emailed again only when the certificate is different: a corrected
+name, an added role, or another role listed on a different tab. Re-sorting the
+sheet or changing a role's capitals does not send again.
+
 ## Local test
 
 `test` generates one certificate from the real template and emails it only to
